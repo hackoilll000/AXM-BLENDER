@@ -1,0 +1,17 @@
+# AXM-BLENDER & AXM-LANG v4.1 LLM Reference (`llms.txt`)
+
+AXM-BLENDER is a high-performance 3D modeling, sculpting, animation, and rendering studio written in AXM-LANG v4.1 and compiled to C11 native code (`--target=native --release`).
+
+## Core Modules & APIs
+- `core/math3d.axm`: Vec2, Vec3, Vec4, Quat, Mat4, Ray, AABB, dot, cross, transform, Ray-AABB, Moller-Trumbore ray-triangle intersection.
+- `core/mesh.axm`: Data-oriented Mesh with flat typed buffers (`verts_xyz`, `normals_xyz`, `uvs_xy`, `tri_indices`) and procedural primitives (`prim_cube`, `prim_uv_sphere`, `prim_torus`, etc.).
+- `modeling/edit_mesh.axm`: Selection masks and mesh editing operators (extrude, inset, loop cut, merge).
+- `modeling/modifiers.axm`: Non-destructive modifier stack (Subdivision Catmull-Clark, Mirror, Array, Smooth, Displace).
+- `render/material.axm`: Principled BSDF & procedural 3D textures (checker, FBM noise, voronoi, gradient).
+- `render/bvh.axm`: BVH acceleration with SAH binned splits and iterative traversal.
+- `render/rasterizer.axm`: Tiled Z-buffer software rasterizer and viewport shading modes.
+- `render/pathtracer.axm`: Cycles-style PBR Monte Carlo path tracer with GGX microfacet sampling, glass refraction, and ACES filmic tone mapping.
+- `anim/keyframes.axm`: Keyframes and cubic Bezier F-Curve evaluator.
+- `anim/armature.axm`: Hierarchical bones and Linear Blend Skinning.
+- `anim/sequencer_export.axm`: Frame-range sequencer and FFmpeg MP4 export pipe.
+- `io/kineta_export.axm`: KINETA v1.0 scene JSON bridge for motion graphics and video compositing.
