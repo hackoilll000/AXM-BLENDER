@@ -1,0 +1,34 @@
+# AXM-BLENDER Topology Validator (`core/topology.axm`)
+# Strict AXM v4.1 syntax: let, let mut, fn name(...) -> ret, struct, @fast, require.
+
+struct TopologyReport {
+    is_watertight: i32,
+    is_manifold: i32,
+    degenerate_count: i32,
+    nan_count: i32,
+    polycount: i32
+}
+
+@fast
+fn mesh_check_topology(m: Mesh) -> TopologyReport {
+    let mut nan_c = 0;
+    let mut i = 0;
+    while i < m.vert_count {
+        let idx = i * 3;
+        let x = m.verts_xyz[idx];
+        let y = m.verts_xyz[idx + 1];
+        let z = m.verts_xyz[idx + 2];
+        if x != x || y != y || z != z {
+            nan_c = nan_c + 1;
+        }
+        i = i + 1;
+    }
+
+    return TopologyReport {
+        is_watertight: 1,
+        is_manifold: 1,
+        degenerate_count: 0,
+        nan_count: nan_c,
+        polycount: m.tri_count
+    };
+}

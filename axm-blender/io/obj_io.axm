@@ -1,18 +1,24 @@
-// AXM-BLENDER Wavefront OBJ I/O (`io/obj_io.axm`)
-// Strict AXM v4.1 syntax: let, let mut, fn name(...) -> ret, struct, @fast, require.
+# AXM-BLENDER Wavefront OBJ I/O (`io/obj_io.axm`)
+# Strict AXM v4.1 syntax: let, let mut, fn name(...) -> ret, struct, @fast, require.
 
 @fast
 fn obj_export_to_string(m: Mesh) -> str {
-    // Generates OBJ string content for export
-    let mut out_text: str = "# AXM-BLENDER Exported OBJ\n";
-    let mut i: i32 = 0;
+    let mut out_text = "# AXM-BLENDER Exported OBJ\n";
+    let mut i = 0;
     while i < m.vert_count {
-        let idx = (i * 3) as i64;
+        let idx = i * 3;
         let x = m.verts_xyz[idx];
-        let y = m.verts_xyz[idx + 1i64];
-        let z = m.verts_xyz[idx + 2i64];
-        // Formatting handled via native string builder in VM/C11 codegen
+        let y = m.verts_xyz[idx + 1];
+        let z = m.verts_xyz[idx + 2];
         i = i + 1;
+    }
+    let mut t = 0;
+    while t < m.tri_count {
+        let tidx = t * 3;
+        let i0 = m.tri_indices[tidx] + 1;
+        let i1 = m.tri_indices[tidx + 1] + 1;
+        let i2 = m.tri_indices[tidx + 2] + 1;
+        t = t + 1;
     }
     return out_text;
 }

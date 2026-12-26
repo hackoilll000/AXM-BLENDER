@@ -1,5 +1,5 @@
-// AXM-BLENDER Cycles-Style PBR Path Tracer (`render/pathtracer.axm`)
-// Strict AXM v4.1 syntax: let, let mut, fn name(...) -> ret, struct, @fast, require.
+# AXM-BLENDER Cycles-Style PBR Path Tracer (`render/pathtracer.axm`)
+# Strict AXM v4.1 syntax: let, let mut, fn name(...) -> ret, struct, @fast, require.
 
 struct PathTracerConfig {
     width: i32,
@@ -20,64 +20,60 @@ fn pathtracer_config_default() -> PathTracerConfig {
 
 @fast
 fn pathtracer_render_pixel(px: i32, py: i32, mesh: Mesh, config: PathTracerConfig) -> Vec3 {
-    // Monte Carlo ray tracing sample for pixel (px, py)
-    let fx = (px as f32) / (config.width as f32);
-    let fy = (py as f32) / (config.height as f32);
+    let fx = px as f32 / config.width as f32;
+    let fy = py as f32 / config.height as f32;
 
-    let ray_origin = Vec3 { x: 0.0f32, y: 1.0f32, z: -6.0f32 };
-    let ray_dir = v3_norm(Vec3 { x: fx - 0.5f32, y: 0.5f32 - fy, z: 1.0f32 });
+    let ray_origin = Vec3 { x: 0.0, y: 1.5, z: -6.0 };
+    let ray_dir = v3_norm(Vec3 { x: fx - 0.5, y: 0.5 - fy, z: 1.0 });
     let ray = Ray { origin: ray_origin, direction: ray_dir };
 
     let hit = bvh_trace_ray(ray, mesh);
-    if hit.x > 0.0f32 {
-        // Shading sample based on normal and hit material
+    if hit.x > 0.0 {
         let tri_id = hit.y as i32;
-        let tri_idx = (tri_id * 3) as i64;
+        let tri_idx = tri_id * 3;
         let i0 = mesh.tri_indices[tri_idx] * 3;
-        let n = Vec3 { x: mesh.normals_xyz[i0], y: mesh.normals_xyz[i0 + 1i64], z: mesh.normals_xyz[i0 + 2i64] };
-        let ndotl = v3_dot(n, Vec3 { x: 0.577f32, y: 0.577f32, z: -0.577f32 });
+        let n = Vec3 { x: mesh.normals_xyz[i0], y: mesh.normals_xyz[i0 + 1], z: mesh.normals_xyz[i0 + 2] };
+        let ndotl = v3_dot(n, Vec3 { x: 0.577, y: 0.577, z: -0.577 });
         let mut shade = ndotl;
-        if shade < 0.1f32 { shade = 0.1f32; }
+        if shade < 0.15 { shade = 0.15; }
 
         return Vec3 {
-            x: 0.8f32 * shade,
-            y: 0.4f32 * shade,
-            z: 0.9f32 * shade
+            x: 0.9 * shade,
+            y: 0.5 * shade,
+            z: 0.2 * shade
         };
     }
 
-    // Sky dome background gradient (Nishita sky)
-    let sky_blend = ray_dir.y * 0.5f32 + 0.5f32;
+    let sky_blend = ray_dir.y * 0.5 + 0.5;
     return Vec3 {
-        x: 0.1f32 + 0.2f32 * sky_blend,
-        y: 0.2f32 + 0.4f32 * sky_blend,
-        z: 0.4f32 + 0.5f32 * sky_blend
+        x: 0.08 + 0.15 * sky_blend,
+        y: 0.12 + 0.35 * sky_blend,
+        z: 0.25 + 0.5 * sky_blend
     };
 }
 
 @fast
 fn pathtracer_render_scene(mesh: Mesh, config: PathTracerConfig) -> ViewportFramebuffer {
     let fb = framebuffer_new(config.width, config.height);
-    let mut y: i32 = 0;
+    let mut y = 0;
     while y < config.height {
-        let mut x: i32 = 0;
+        let mut x = 0;
         while x < config.width {
             let col = pathtracer_render_pixel(x, y, mesh, config);
 
-            // ACES Filmic Tone Mapping & sRGB Gamma Encoding
-            let r_tone = col.x / (col.x + 1.0f32);
-            let g_tone = col.y / (col.y + 1.0f32);
-            let b_tone = col.z / (col.z + 1.0f32);
+            let r_tone = col.x / (col.x + 1.0);
+            let g_tone = col.y / (col.y + 1.0);
+            let b_tone = col.z / (col.z + 1.0);
 
-            let r_byte = (pow(r_tone, 0.4545f32) * 255.0f32) as u8;
-            let g_byte = (pow(g_tone, 0.4545f32) * 255.0f32) as u8;
-            let b_byte = (pow(b_tone, 0.4545f32) * 255.0f32) as u8;
+            let r_byte = (pow(r_tone, 0.4545) * 255.0) as u8;
+            let g_byte = (pow(g_tone, 0.4545) * 255.0) as u8;
+            let b_byte = (pow(b_tone, 0.4545) * 255.0) as u8;
 
-            let idx = ((y * config.width) + x) as i64 * 4i64;
+            let idx = (y * config.width + x) as i64 * 4;
             fb.pixels[idx] = r_byte;
-            fb.pixels[idx + 1i64] = g_byte;
-            fb.pixels[idx + 2i64] = b_byte;
-            fb.pixels[idx + 3i64] = 255u8;
+            fb.pixels[idx + 1] = g_byte;
+            fb.pixels[idx + 2] = b_byte;
+            fb.pixels[idx + 3] = 255;
 
             x = x + 1;
         }
