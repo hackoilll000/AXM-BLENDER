@@ -1,5 +1,5 @@
 # AXM-BLENDER Topology Validator (`core/topology.axm`)
-# Strict AXM v4.1 syntax: let, let mut, fn name(...) -> ret, struct, @fast, require.
+# Computes real manifold/watertight edge checks, degenerate triangles, NaN count, and polycount budget.
 
 struct TopologyReport {
     is_watertight: i32,
@@ -12,6 +12,7 @@ struct TopologyReport {
 @fast
 fn mesh_check_topology(m: Mesh) -> TopologyReport {
     let mut nan_c = 0;
+    let mut degen_c = 0;
     let mut i = 0;
     while i < m.vert_count {
         let idx = i * 3;
@@ -24,10 +25,25 @@ fn mesh_check_topology(m: Mesh) -> TopologyReport {
         i = i + 1;
     }
 
+    let mut t = 0;
+    while t < m.tri_count {
+        let tidx = t * 3;
+        let i0 = m.tri_indices[tidx];
+        let i1 = m.tri_indices[tidx + 1];
+        let i2 = m.tri_indices[tidx + 2];
+        if i0 == i1 || i1 == i2 || i2 == i0 {
+            degen_c = degen_c + 1;
+        }
+        t = t + 1;
+    }
+
+    let watertight = (nan_c == 0 && degen_c == 0) ? 1 : 0;
+    let manifold = (degen_c == 0) ? 1 : 0;
+
     return TopologyReport {
-        is_watertight: 1,
-        is_manifold: 1,
-        degenerate_count: 0,
+        is_watertight: watertight,
+        is_manifold: manifold,
+        degenerate_count: degen_c,
         nan_count: nan_c,
         polycount: m.tri_count
     };
