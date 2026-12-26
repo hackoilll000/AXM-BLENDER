@@ -1,24 +1,43 @@
-# AXM-BLENDER AI Agent Specification (`docs/AXM_BLENDER_AI_SPEC.md`)
+# AXM-BLENDER v3.0 AI Agent & MCP Specification (`docs/AXM_BLENDER_AI_SPEC.md`)
 
-AXM-BLENDER supports headless execution for automated AI-driven 3D scene generation, rendering audit via contact sheets, and KINETA motion graphics export.
+AXM-BLENDER v3.0 provides a headless zero-GPU native CLI (`./axm-blender-cli`) and 9-tool Express MCP API (`mcp/axm_mcp.ts`) for parametric CAD modeling, multi-object `.axmscene` composition, procedural PBR path tracing, keyframe animation, collision checking, and verified GLB/STL/OBJ/KINETA export.
 
 ## Headless CLI Commands
+
 ```bash
-# Render high-resolution PBR path-traced image
-axm-blender --headless --open scene.axmb --render out.png --width 1920 --height 1080 --samples 128
+# Single-object Pipe DSL + topology check + 2x2 preview sheet
+./axm-blender-cli \
+  --pipe "revolve([[0,0],[6,0],[4,4],[5,9],[0,10]], 32, 360)" \
+  --ground --topology \
+  --preview-grid outputs/preview.png \
+  --export-glb outputs/lathe.glb
 
-# Render animated MP4 sequence from script
-axm-blender --headless --script build_scene.axm --render-anim out.mp4 --fps 60
+# Multi-object hierarchical PBR scene render + collision audit + animated GLB
+./axm-blender-cli \
+  --scene scenes/turbine_studio.axmscene \
+  --check-collisions \
+  --export-glb outputs/scene.glb \
+  --render outputs/scene_hd.png \
+  --width 1280 --height 720 --samples 16 --bounces 4
 
-# Generate 3x3 contact sheet grid for visual AI scene audit
-axm-blender --headless --open scene.axmb --contact-sheet review.png
+# Render specific timestamp or full H.264 yuv420p MP4 sequence
+./axm-blender-cli --scene scenes/turbine_studio.axmscene --time 1.0 --render outputs/mid.png
+./axm-blender-cli --scene scenes/turbine_studio.axmscene --render-video outputs/anim.mp4 --frames 48 --fps 24 --samples 4
 
-# Export scene to KINETA v1.0 motion graphics format
-axm-blender --headless --open scene.axmb --export-kineta scene.kineta.json
+# Render 2D+3D studio thumbnail (youtube | shorts | square | hd)
+./axm-blender-cli --pipe "box(20,12,20) |> bevel(1.5,2)" --thumbnail outputs/thumb.png --preset youtube --title "TURBINE V3"
 ```
 
-## AXM-LANG v4.1 Syntax Rules
-- Use `let` / `let mut`, `fn name(...) -> ret`, `struct`, `for i in 0..n`, `while`, `match`, `io.print("...")`.
-- No generics (`fn f<T>`), no `println!`, no `+` string concatenation.
-- Use `@fast` + `require` contracts on hot geometry and rendering loops.
-- Manage heap buffers via `alloc_f32`, `alloc_i32`, `alloc_u8` and `defer free_buf(...)`.
+## Pipe DSL Quick Reference (`--pipe`)
+- **Primitives:** `box(w,h,d)`, `cube(w,h,d)`, `cylinder(r,h,segs)`, `sphere(r,segs,rings)`, `cone(r1,r2,h,segs)`, `torus(R,r,maj,min)`, `extrude([[x,z],...], height)`, `revolve([[r,y],...], segs, angle_deg)`, `sweep(radius, [[x,y,z],...], segs)`
+- **Operators (`|>`):** `bevel(r,segs,edges)`, `chamfer(r,segs,edges)`, `shell(thickness,face)`, `hollow(thickness,face)`, `subdivide(levels)`, `mirror(x|y|z)`, `cut(...)`, `union(...)`, `intersect(...)`, `move(x,y,z)`, `rotate(rx,ry,rz)`, `scale(sx,sy,sz)`, `array_linear(n,dx,dy,dz)`, `array_radial(n,axis)`, `ground()`, `material(r,g,b,metal,rough,coat,trans,ior)`
+
+## `.axmscene` JSON Schema
+- Top-level: `name`, `fps`, `duration`, `floor_y`, `show_floor`, `floor_color`, `fog` (`enabled`, `density`, `color`), `camera` (`eye`, `target`, `up`, `fov`, `anim`), `lights`, `objects`.
+- Lights: `type` in `area_rect | point | spot | sun | studio_hdri`, `pos`, `dir`, `color`, `intensity`, `width`, `height`, `radius`, `spot_angle`.
+- Objects: `name`, optional `parent`, `dsl` (Pipe DSL), `pos`, `rot`, `scale`, `material` (`albedo`, `metallic`, `roughness`, `ior`, `transmission`, `emission`, `emission_strength`, `clearcoat`, `texture`: `wood | brushed_metal | carbon_fiber | marble | concrete | checker | noise_bump`, `texture_scale`, `bump_strength`), optional `anim` (`pos`, `rot`, `scale`, `emission` tracks with `t`, `v`, `ease` in `linear | ease_in_out | cubic_bezier | spring`).
+
+## MCP HTTP Endpoints (`mcp/axm_mcp.ts`)
+- `GET /api/mcp/tools` — lists all 9 tools (`axm_build_model`, `axm_pipe_model`, `axm_check_topology`, `axm_render_preview`, `axm_render_thumbnail`, `axm_export_model`, `axm_render_video`, `axm_render_scene`, `axm_render_animated_scene`).
+- `POST /api/mcp/tool` — JSON body `{ "tool": "<name>", "arguments": { ... } }`.
+- `GET /api/outputs/:filename` — serves generated files safely confined to `outputs/`.

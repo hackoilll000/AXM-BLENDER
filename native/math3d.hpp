@@ -221,6 +221,143 @@ inline Vec3 rotate_euler_deg(const Vec3& p, const Vec3& deg) {
     return {b.x * cz - b.y * sz, b.x * sz + b.y * cz, b.z};
 }
 
+// Quaternion for glTF 2.0 rotation export and smooth interpolation
+struct Quat {
+    float x = 0.0f, y = 0.0f, z = 0.0f, w = 1.0f;
+
+    static Quat from_euler_deg(const Vec3& deg) {
+        // Matches rotate_euler_deg order: Rz * Ry * Rx
+        float hx = deg.x * static_cast<float>(PI / 360.0);
+        float hy = deg.y * static_cast<float>(PI / 360.0);
+        float hz = deg.z * static_cast<float>(PI / 360.0);
+        float cx = std::cos(hx), sx = std::sin(hx);
+        float cy = std::cos(hy), sy = std::sin(hy);
+        float cz = std::cos(hz), sz = std::sin(hz);
+        // q = qz * qy * qx
+        Quat qx{sx, 0, 0, cx};
+        Quat qy{0, sy, 0, cy};
+        Quat qz{0, 0, sz, cz};
+        auto mul = [](const Quat& a, const Quat& b) -> Quat {
+            return {
+                a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+                a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+                a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+                a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z
+            };
+        };
+        Quat r = mul(mul(qz, qy), qx);
+        float l = std::sqrt(r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w);
+        if (l > 1e-12f) { r.x /= l; r.y /= l; r.z /= l; r.w /= l; }
+        return r;
+    }
+};
+
+// Row-major 4x4 affine matrix for scene graph & TLAS/BLAS transforms
+struct Mat4 {
+    float m[4][4] = {
+        {1, 0, 0, 0},
+        {0, 1, 0, 0},
+        {0, 0, 1, 0},
+        {0, 0, 0, 1}
+    };
+
+    static Mat4 identity() { return Mat4{}; }
+
+    static Mat4 from_trs(const Vec3& pos, const Vec3& rot_deg, const Vec3& scl) {
+        Vec3 ex = rotate_euler_deg(Vec3(1, 0, 0), rot_deg) * scl.x;
+        Vec3 ey = rotate_euler_deg(Vec3(0, 1, 0), rot_deg) * scl.y;
+        Vec3 ez = rotate_euler_deg(Vec3(0, 0, 1), rot_deg) * scl.z;
+        Mat4 r;
+        r.m[0][0] = ex.x; r.m[0][1] = ey.x; r.m[0][2] = ez.x; r.m[0][3] = pos.x;
+        r.m[1][0] = ex.y; r.m[1][1] = ey.y; r.m[1][2] = ez.y; r.m[1][3] = pos.y;
+        r.m[2][0] = ex.z; r.m[2][1] = ey.z; r.m[2][2] = ez.z; r.m[2][3] = pos.z;
+        r.m[3][0] = 0;    r.m[3][1] = 0;    r.m[3][2] = 0;    r.m[3][3] = 1;
+        return r;
+    }
+
+    Mat4 operator*(const Mat4& b) const {
+        Mat4 out;
+        for (int r = 0; r < 4; ++r) {
+            for (int c = 0; c < 4; ++c) {
+                out.m[r][c] = m[r][0] * b.m[0][c] + m[r][1] * b.m[1][c] +
+                              m[r][2] * b.m[2][c] + m[r][3] * b.m[3][c];
+            }
+        }
+        return out;
+    }
+
+    Vec3 transform_point(const Vec3& p) const {
+        return {
+            m[0][0] * p.x + m[0][1] * p.y + m[0][2] * p.z + m[0][3],
+            m[1][0] * p.x + m[1][1] * p.y + m[1][2] * p.z + m[1][3],
+            m[2][0] * p.x + m[2][1] * p.y + m[2][2] * p.z + m[2][3]
+        };
+    }
+
+    Vec3 transform_vector(const Vec3& v) const {
+        return {
+            m[0][0] * v.x + m[0][1] * v.y + m[0][2] * v.z,
+            m[1][0] * v.x + m[1][1] * v.y + m[1][2] * v.z,
+            m[2][0] * v.x + m[2][1] * v.y + m[2][2] * v.z
+        };
+    }
+
+    // Transform normal using upper-left 3x3 of inverse matrix (transposed)
+    Vec3 transform_normal_from_inv(const Vec3& n) const {
+        return normalize(Vec3{
+            m[0][0] * n.x + m[1][0] * n.y + m[2][0] * n.z,
+            m[0][1] * n.x + m[1][1] * n.y + m[2][1] * n.z,
+            m[0][2] * n.x + m[1][2] * n.y + m[2][2] * n.z
+        });
+    }
+
+    Mat4 inverse_affine() const {
+        float a00 = m[0][0], a01 = m[0][1], a02 = m[0][2];
+        float a10 = m[1][0], a11 = m[1][1], a12 = m[1][2];
+        float a20 = m[2][0], a21 = m[2][1], a22 = m[2][2];
+
+        float c00 =  (a11 * a22 - a12 * a21);
+        float c01 = -(a10 * a22 - a12 * a20);
+        float c02 =  (a10 * a21 - a11 * a20);
+        float det = a00 * c00 + a01 * c01 + a02 * c02;
+        if (std::fabs(det) < 1e-12f) return Mat4::identity();
+        float inv_det = 1.0f / det;
+
+        Mat4 inv;
+        inv.m[0][0] = c00 * inv_det;
+        inv.m[0][1] = -(a01 * a22 - a02 * a21) * inv_det;
+        inv.m[0][2] =  (a01 * a12 - a02 * a11) * inv_det;
+        inv.m[1][0] = c01 * inv_det;
+        inv.m[1][1] =  (a00 * a22 - a02 * a20) * inv_det;
+        inv.m[1][2] = -(a00 * a12 - a02 * a10) * inv_det;
+        inv.m[2][0] = c02 * inv_det;
+        inv.m[2][1] = -(a00 * a21 - a01 * a20) * inv_det;
+        inv.m[2][2] =  (a00 * a11 - a01 * a10) * inv_det;
+
+        Vec3 t(m[0][3], m[1][3], m[2][3]);
+        Vec3 it = inv.transform_vector(-t);
+        inv.m[0][3] = it.x;
+        inv.m[1][3] = it.y;
+        inv.m[2][3] = it.z;
+        inv.m[3][0] = 0; inv.m[3][1] = 0; inv.m[3][2] = 0; inv.m[3][3] = 1;
+        return inv;
+    }
+
+    AABB transform_aabb(const AABB& local) const {
+        AABB w;
+        if (!std::isfinite(local.bmin.x)) return w;
+        for (int ix = 0; ix < 2; ++ix)
+            for (int iy = 0; iy < 2; ++iy)
+                for (int iz = 0; iz < 2; ++iz)
+                    w.expand(transform_point({
+                        ix ? local.bmax.x : local.bmin.x,
+                        iy ? local.bmax.y : local.bmin.y,
+                        iz ? local.bmax.z : local.bmin.z
+                    }));
+        return w;
+    }
+};
+
 } // namespace axm
 
 #endif

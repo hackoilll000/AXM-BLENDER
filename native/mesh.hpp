@@ -11,6 +11,7 @@
 namespace axm {
 
 struct Material {
+    std::string name = "AXM_PrincipledBSDF";
     Vec3 albedo{0.82f, 0.52f, 0.22f};
     float metallic = 0.65f;
     float roughness = 0.24f;
@@ -19,6 +20,9 @@ struct Material {
     float transmission = 0.0f;
     Vec3 emission{0.0f, 0.0f, 0.0f};
     float emission_strength = 0.0f;
+    std::string texture = "none"; // none|wood|brushed_metal|carbon_fiber|marble|concrete|checker|noise_bump
+    float texture_scale = 1.0f;
+    float bump_strength = 0.0f;
 };
 
 struct TopologyReport {

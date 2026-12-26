@@ -1,17 +1,15 @@
-# AXM-BLENDER & AXM-LANG v4.1 LLM Reference (`llms.txt`)
+# AXM-BLENDER v3.0 LLM & Agent Reference (`llms.txt`)
 
-AXM-BLENDER is a high-performance 3D modeling, sculpting, animation, and rendering studio written in AXM-LANG v4.1 and compiled to C11 native code (`--target=native --release`).
+AXM-BLENDER v3.0 combines a zero-GPU C++20 native CAD + TLAS/BLAS CPU path-tracing engine (`./axm-blender-cli`), a 9-tool MCP server (`mcp/axm_mcp.ts`), AXM-LANG v4.1 modules (`axm-blender/`), and a React + Three.js web studio (`src/`).
 
-## Core Modules & APIs
-- `core/math3d.axm`: Vec2, Vec3, Vec4, Quat, Mat4, Ray, AABB, dot, cross, transform, Ray-AABB, Moller-Trumbore ray-triangle intersection.
-- `core/mesh.axm`: Data-oriented Mesh with flat typed buffers (`verts_xyz`, `normals_xyz`, `uvs_xy`, `tri_indices`) and procedural primitives (`prim_cube`, `prim_uv_sphere`, `prim_torus`, etc.).
-- `modeling/edit_mesh.axm`: Selection masks and mesh editing operators (extrude, inset, loop cut, merge).
-- `modeling/modifiers.axm`: Non-destructive modifier stack (Subdivision Catmull-Clark, Mirror, Array, Smooth, Displace).
-- `render/material.axm`: Principled BSDF & procedural 3D textures (checker, FBM noise, voronoi, gradient).
-- `render/bvh.axm`: BVH acceleration with SAH binned splits and iterative traversal.
-- `render/rasterizer.axm`: Tiled Z-buffer software rasterizer and viewport shading modes.
-- `render/pathtracer.axm`: Cycles-style PBR Monte Carlo path tracer with GGX microfacet sampling, glass refraction, and ACES filmic tone mapping.
-- `anim/keyframes.axm`: Keyframes and cubic Bezier F-Curve evaluator.
-- `anim/armature.axm`: Hierarchical bones and Linear Blend Skinning.
-- `anim/sequencer_export.axm`: Frame-range sequencer and FFmpeg MP4 export pipe.
-- `io/kineta_export.axm`: KINETA v1.0 scene JSON bridge for motion graphics and video compositing.
+## Native Engine Headers (`native/`)
+- `native/math3d.hpp`: Vec2, Vec3, Vec3d, Quat, Mat4 (row-major TRS, inverse, normal matrix), Ray, AABB, orthonormal basis helpers.
+- `native/mesh.hpp`: Mesh, Material (PBR metallic/roughness/IOR/transmission/clearcoat/emission + 3D procedural texture params), half-edge/edge-hash manifold & watertightness validator (`check_topology`).
+- `native/geometry.hpp`: Watertight primitives (`make_box`, `make_cylinder`, `make_sphere`, `make_cone`, `make_torus`), `apply_bevel`, `apply_shell`, `apply_array_linear/radial`, exact triangle-triangle BSP CSG (`csg_union`, `csg_subtract`, `csg_intersect`).
+- `native/cad_ops.hpp`: `make_extrude` (ear-clipping polygon solid), `make_revolve` (full/partial lathe), `make_sweep` (Catmull-Rom + Bishop parallel transport), `apply_subdivide` (Loop 1->4), `apply_hollow`, `apply_chamfer`, `apply_mirror`.
+- `native/dsl.hpp`: Forma-style Pipe DSL (`|>`) supporting primitives, CAD ops, booleans, transforms, and PBR materials.
+- `native/bvh.hpp`: Binned SAH flat-array BVH (`BVH`) with iterative ray and shadow traversal.
+- `native/anim.hpp`: Keyframe evaluator (`linear`, `ease_in_out`, `cubic_bezier`, `spring`) for object TRS/emission and camera tracks.
+- `native/scene.hpp` & `native/scene_json.hpp`: Multi-object parent-child scene graph, 3D procedural PBR textures + bump mapping, custom lights, fog, TLAS+BLAS tracing, and animated interpenetration collision checker (`check_scene_collisions`).
+- `native/pathtracer.hpp` & `native/scene_renderer.hpp`: Multi-sample multi-bounce PBR path tracer, G-buffer edge-preserving A-Trous denoiser, 2x2 preview grids, 2D+3D thumbnails, and direct `ffmpeg` (`fork`/`execvp`) MP4 export.
+- `native/exporters.hpp`: Real binary glTF 2.0 (`.glb`, single-mesh and hierarchical animated multi-material scene), binary `.stl`, `.obj` + `.mtl`, and KINETA v1.0 `.kineta.json`.

@@ -296,6 +296,67 @@ inline void denoise_hdr(std::vector<Vec3>& img, int w, int h) {
     img = std::move(out);
 }
 
+// Fast Edge-Preserving A-Trous Wavelet Denoiser (steps 1, 2, 4) with Normal/Depth/Albedo guides
+inline void atrous_denoise_hdr(std::vector<Vec3>& img,
+                               const std::vector<Vec3>& normals,
+                               const std::vector<float>& depths,
+                               const std::vector<Vec3>& albedos,
+                               int w, int h, int passes = 3) {
+    static const float K[3] = {1.0f, 0.6667f, 0.25f}; // 5x5 B3-spline wavelet weights (approx)
+    std::vector<Vec3> temp(img.size());
+    bool has_guides = (normals.size() == img.size() && depths.size() == img.size() && albedos.size() == img.size());
+
+    for (int p = 0; p < passes; ++p) {
+        int step = 1 << p;
+        float sigma_c = 0.45f * static_cast<float>(step) + 0.15f;
+        float inv_c2 = 1.0f / (sigma_c * sigma_c);
+        float inv_n = 1.0f / (0.12f * 0.12f);
+        float inv_a = 1.0f / (0.15f * 0.15f);
+
+        #pragma omp parallel for schedule(static)
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                size_t ci = static_cast<size_t>(y) * w + x;
+                Vec3 cc = img[ci];
+                float c_luma = 0.299f * cc.x + 0.587f * cc.y + 0.114f * cc.z;
+                Vec3 cn = has_guides ? normals[ci] : Vec3(0, 1, 0);
+                float cd = has_guides ? depths[ci] : 0.0f;
+                Vec3 ca = has_guides ? albedos[ci] : Vec3(1, 1, 1);
+                float d_scale = std::max(0.5f, cd * 0.06f);
+                float inv_d2 = 1.0f / (d_scale * d_scale);
+
+                Vec3 sum(0, 0, 0);
+                float wsum = 0.0f;
+                for (int dy = -2; dy <= 2; ++dy) {
+                    int ny = std::clamp(y + dy * step, 0, h - 1);
+                    float ky = K[std::abs(dy)];
+                    for (int dx = -2; dx <= 2; ++dx) {
+                        int nx = std::clamp(x + dx * step, 0, w - 1);
+                        size_t ni = static_cast<size_t>(ny) * w + nx;
+                        float wt = ky * K[std::abs(dx)];
+                        Vec3 nc = img[ni];
+                        float n_luma = 0.299f * nc.x + 0.587f * nc.y + 0.114f * nc.z;
+                        float dl = (n_luma - c_luma) / std::max(0.25f, c_luma + 0.15f);
+                        wt *= std::exp(-dl * dl * inv_c2 * 1.4f);
+
+                        if (has_guides) {
+                            Vec3 dn = cn - normals[ni];
+                            float n_err = dot(dn, dn);
+                            float dd = cd - depths[ni];
+                            Vec3 da = ca - albedos[ni];
+                            wt *= std::exp(-n_err * inv_n - dd * dd * inv_d2 - dot(da, da) * inv_a);
+                        }
+                        sum += nc * wt;
+                        wsum += wt;
+                    }
+                }
+                temp[ci] = sum / std::max(1e-6f, wsum);
+            }
+        }
+        img.swap(temp);
+    }
+}
+
 // Render a single view into RGB8 vector
 inline std::vector<uint8_t> render_view_rgb(const BVH& bvh, const Material& mat, const Camera& cam,
                                             const RenderSettings& cfg) {

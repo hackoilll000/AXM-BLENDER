@@ -353,6 +353,300 @@ inline bool export_kineta_json(const Mesh& m, const std::string& path,
     return w == content.size();
 }
 
+// 5. Full Multi-Object, Hierarchical, Multi-Material & Animated glTF 2.0 (.glb) Exporter
+template <typename SceneT>
+inline bool export_scene_glb_binary(const SceneT& scene, const std::string& path) {
+    if (scene.objects.empty()) return false;
+
+    auto esc_json = [](const std::string& s) -> std::string {
+        std::string out;
+        for (char c : s) {
+            if (c == '"') out += "\\\"";
+            else if (c == '\\') out += "\\\\";
+            else if (c == '\n') out += "\\n";
+            else if (c == '\r') {}
+            else out += c;
+        }
+        return out;
+    };
+
+    std::vector<uint8_t> bin;
+    struct BV { size_t offset; size_t len; int target; };
+    struct Acc { int bv; int comp_type; size_t count; const char* type; bool has_minmax; Vec3 bmin; Vec3 bmax; };
+    std::vector<BV> bvs;
+    std::vector<Acc> accs;
+
+    auto align4 = [&]() {
+        while (bin.size() % 4 != 0) bin.push_back(0);
+    };
+    auto append_bytes = [&](const void* ptr, size_t nbytes, int target) -> int {
+        align4();
+        size_t off = bin.size();
+        const uint8_t* p = reinterpret_cast<const uint8_t*>(ptr);
+        bin.insert(bin.end(), p, p + nbytes);
+        int idx = static_cast<int>(bvs.size());
+        bvs.push_back({off, nbytes, target});
+        return idx;
+    };
+
+    bool use_transmission = false;
+    bool use_ior = false;
+    bool use_clearcoat = false;
+
+    // Build geometry & materials per object
+    std::vector<int> mesh_indices;
+    for (const auto& obj : scene.objects) {
+        ExportBuffer eb = build_render_buffer(obj.mesh);
+        if (eb.indices.empty()) { mesh_indices.push_back(-1); continue; }
+        if (obj.mesh.mat.transmission > 0.01f) use_transmission = true;
+        if (std::fabs(obj.mesh.mat.ior - 1.5f) > 0.01f || obj.mesh.mat.transmission > 0.01f) use_ior = true;
+        if (obj.mesh.mat.clearcoat > 0.01f) use_clearcoat = true;
+
+        int bv_p = append_bytes(eb.positions.data(), eb.positions.size() * 12, 34962);
+        int bv_n = append_bytes(eb.normals.data(), eb.normals.size() * 12, 34962);
+        int bv_i = append_bytes(eb.indices.data(), eb.indices.size() * 4, 34963);
+
+        int a_p = static_cast<int>(accs.size());
+        accs.push_back({bv_p, 5126, eb.positions.size(), "VEC3", true, eb.min_pos, eb.max_pos});
+        accs.push_back({bv_n, 5126, eb.normals.size(), "VEC3", false, {}, {}});
+        accs.push_back({bv_i, 5125, eb.indices.size(), "SCALAR", false, {}, {}});
+        mesh_indices.push_back(a_p);
+    }
+
+    // Build glTF 2.0 animation samplers & channels for all animated objects
+    struct AnimSampler { int input_acc; int output_acc; };
+    struct AnimChannel { int sampler; int node; const char* path; };
+    std::vector<AnimSampler> samplers;
+    std::vector<AnimChannel> channels;
+
+    int sample_count = std::max(2, static_cast<int>(std::ceil(scene.duration_sec * scene.fps)) + 1);
+    std::vector<float> times(sample_count);
+    for (int k = 0; k < sample_count; ++k) {
+        times[k] = (k == sample_count - 1) ? scene.duration_sec
+                 : (scene.duration_sec * static_cast<float>(k) / static_cast<float>(sample_count - 1));
+    }
+
+    bool any_anim = false;
+    for (const auto& obj : scene.objects) if (obj.anim.has_any()) { any_anim = true; break; }
+    int time_acc = -1;
+    if (any_anim) {
+        int bv_t = append_bytes(times.data(), times.size() * 4, 0);
+        time_acc = static_cast<int>(accs.size());
+        accs.push_back({bv_t, 5126, times.size(), "SCALAR", true, {times.front(), 0, 0}, {times.back(), 0, 0}});
+    }
+
+    for (size_t oi = 0; oi < scene.objects.size(); ++oi) {
+        const auto& obj = scene.objects[oi];
+        if (!obj.anim.pos.empty()) {
+            std::vector<float> vals;
+            vals.reserve(times.size() * 3);
+            for (float t : times) {
+                Vec3 p = obj.anim.pos.evaluate(t, obj.pos);
+                vals.push_back(p.x); vals.push_back(p.y); vals.push_back(p.z);
+            }
+            int bv = append_bytes(vals.data(), vals.size() * 4, 0);
+            int acc = static_cast<int>(accs.size());
+            accs.push_back({bv, 5126, times.size(), "VEC3", false, {}, {}});
+            int sidx = static_cast<int>(samplers.size());
+            samplers.push_back({time_acc, acc});
+            channels.push_back({sidx, static_cast<int>(oi), "translation"});
+        }
+        if (!obj.anim.rot.empty()) {
+            std::vector<float> vals;
+            vals.reserve(times.size() * 4);
+            for (float t : times) {
+                Quat q = Quat::from_euler_deg(obj.anim.rot.evaluate(t, obj.rot_deg));
+                vals.push_back(q.x); vals.push_back(q.y); vals.push_back(q.z); vals.push_back(q.w);
+            }
+            int bv = append_bytes(vals.data(), vals.size() * 4, 0);
+            int acc = static_cast<int>(accs.size());
+            accs.push_back({bv, 5126, times.size(), "VEC4", false, {}, {}});
+            int sidx = static_cast<int>(samplers.size());
+            samplers.push_back({time_acc, acc});
+            channels.push_back({sidx, static_cast<int>(oi), "rotation"});
+        }
+        if (!obj.anim.scale.empty()) {
+            std::vector<float> vals;
+            vals.reserve(times.size() * 3);
+            for (float t : times) {
+                Vec3 s = obj.anim.scale.evaluate(t, obj.scale);
+                vals.push_back(s.x); vals.push_back(s.y); vals.push_back(s.z);
+            }
+            int bv = append_bytes(vals.data(), vals.size() * 4, 0);
+            int acc = static_cast<int>(accs.size());
+            accs.push_back({bv, 5126, times.size(), "VEC3", false, {}, {}});
+            int sidx = static_cast<int>(samplers.size());
+            samplers.push_back({time_acc, acc});
+            channels.push_back({sidx, static_cast<int>(oi), "scale"});
+        }
+    }
+
+    align4();
+    size_t bin_chunk_len = bin.size();
+
+    // Serialize JSON chunk
+    std::ostringstream js;
+    js << std::fixed << std::setprecision(6);
+    js << "{\"asset\":{\"version\":\"2.0\",\"generator\":\"AXM-BLENDER v3.0 Native Engine\"}";
+
+    std::vector<std::string> exts;
+    if (use_transmission) exts.push_back("KHR_materials_transmission");
+    if (use_ior) exts.push_back("KHR_materials_ior");
+    if (use_clearcoat) exts.push_back("KHR_materials_clearcoat");
+    if (!exts.empty()) {
+        js << ",\"extensionsUsed\":[";
+        for (size_t i = 0; i < exts.size(); ++i) js << (i ? "," : "") << "\"" << exts[i] << "\"";
+        js << "]";
+    }
+
+    // Root scene nodes (objects without parent)
+    js << ",\"scene\":0,\"scenes\":[{\"name\":\"" << esc_json(scene.name) << "\",\"nodes\":[";
+    bool first_root = true;
+    for (size_t i = 0; i < scene.objects.size(); ++i) {
+        if (scene.objects[i].parent_idx < 0) {
+            if (!first_root) js << ",";
+            js << i;
+            first_root = false;
+        }
+    }
+    js << "]}]";
+
+    // Nodes with hierarchy & TRS
+    js << ",\"nodes\":[";
+    for (size_t i = 0; i < scene.objects.size(); ++i) {
+        const auto& o = scene.objects[i];
+        Quat q = Quat::from_euler_deg(o.rot_deg);
+        if (i) js << ",";
+        js << "{\"name\":\"" << esc_json(o.name) << "\"";
+        if (mesh_indices[i] >= 0) js << ",\"mesh\":" << i;
+        js << ",\"translation\":[" << o.pos.x << "," << o.pos.y << "," << o.pos.z << "]";
+        js << ",\"rotation\":[" << q.x << "," << q.y << "," << q.z << "," << q.w << "]";
+        js << ",\"scale\":[" << o.scale.x << "," << o.scale.y << "," << o.scale.z << "]";
+        if (!o.children.empty()) {
+            js << ",\"children\":[";
+            for (size_t c = 0; c < o.children.size(); ++c) js << (c ? "," : "") << o.children[c];
+            js << "]";
+        }
+        js << "}";
+    }
+    js << "]";
+
+    // Materials with emissive & KHR PBR extensions
+    js << ",\"materials\":[";
+    for (size_t i = 0; i < scene.objects.size(); ++i) {
+        const auto& mat = scene.objects[i].mesh.mat;
+        if (i) js << ",";
+        js << "{\"name\":\"" << esc_json(mat.name) << "\",\"pbrMetallicRoughness\":{"
+           << "\"baseColorFactor\":[" << mat.albedo.x << "," << mat.albedo.y << "," << mat.albedo.z << ",1.0],"
+           << "\"metallicFactor\":" << std::clamp(mat.metallic, 0.0f, 1.0f) << ","
+           << "\"roughnessFactor\":" << std::clamp(mat.roughness, 0.0f, 1.0f) << "}";
+        if (mat.emission_strength > 0.0f) {
+            Vec3 ef = clamp01(mat.emission * std::min(1.0f, mat.emission_strength));
+            js << ",\"emissiveFactor\":[" << ef.x << "," << ef.y << "," << ef.z << "]";
+        }
+        bool has_ext = (mat.transmission > 0.01f) || (std::fabs(mat.ior - 1.5f) > 0.01f) || (mat.clearcoat > 0.01f);
+        if (has_ext) {
+            js << ",\"extensions\":{";
+            bool fe = true;
+            if (mat.transmission > 0.01f) {
+                js << (fe ? "" : ",") << "\"KHR_materials_transmission\":{\"transmissionFactor\":" << std::clamp(mat.transmission, 0.0f, 1.0f) << "}";
+                fe = false;
+            }
+            if (use_ior && (std::fabs(mat.ior - 1.5f) > 0.01f || mat.transmission > 0.01f)) {
+                js << (fe ? "" : ",") << "\"KHR_materials_ior\":{\"ior\":" << std::max(1.0f, mat.ior) << "}";
+                fe = false;
+            }
+            if (mat.clearcoat > 0.01f) {
+                js << (fe ? "" : ",") << "\"KHR_materials_clearcoat\":{\"clearcoatFactor\":" << std::clamp(mat.clearcoat, 0.0f, 1.0f) << "}";
+                fe = false;
+            }
+            js << "}";
+        }
+        js << "}";
+    }
+    js << "]";
+
+    // Meshes
+    js << ",\"meshes\":[";
+    for (size_t i = 0; i < scene.objects.size(); ++i) {
+        if (i) js << ",";
+        int a0 = mesh_indices[i];
+        js << "{\"name\":\"" << esc_json(scene.objects[i].name) << "\",\"primitives\":[{";
+        if (a0 >= 0) {
+            js << "\"attributes\":{\"POSITION\":" << a0 << ",\"NORMAL\":" << (a0 + 1)
+               << "},\"indices\":" << (a0 + 2) << ",\"material\":" << i << ",\"mode\":4";
+        }
+        js << "}]}";
+    }
+    js << "]";
+
+    // Animations
+    if (!channels.empty()) {
+        js << ",\"animations\":[{\"name\":\"MainTimeline\",\"samplers\":[";
+        for (size_t i = 0; i < samplers.size(); ++i) {
+            if (i) js << ",";
+            js << "{\"input\":" << samplers[i].input_acc << ",\"interpolation\":\"LINEAR\",\"output\":" << samplers[i].output_acc << "}";
+        }
+        js << "],\"channels\":[";
+        for (size_t i = 0; i < channels.size(); ++i) {
+            if (i) js << ",";
+            js << "{\"sampler\":" << channels[i].sampler << ",\"target\":{\"node\":" << channels[i].node
+               << ",\"path\":\"" << channels[i].path << "\"}}";
+        }
+        js << "]}]";
+    }
+
+    // Accessors
+    js << ",\"accessors\":[";
+    for (size_t i = 0; i < accs.size(); ++i) {
+        const auto& a = accs[i];
+        if (i) js << ",";
+        js << "{\"bufferView\":" << a.bv << ",\"componentType\":" << a.comp_type
+           << ",\"count\":" << a.count << ",\"type\":\"" << a.type << "\"";
+        if (a.has_minmax) {
+            if (std::strcmp(a.type, "SCALAR") == 0) {
+                js << ",\"min\":[" << a.bmin.x << "],\"max\":[" << a.bmax.x << "]";
+            } else {
+                js << ",\"min\":[" << a.bmin.x << "," << a.bmin.y << "," << a.bmin.z
+                   << "],\"max\":[" << a.bmax.x << "," << a.bmax.y << "," << a.bmax.z << "]";
+            }
+        }
+        js << "}";
+    }
+    js << "]";
+
+    // BufferViews
+    js << ",\"bufferViews\":[";
+    for (size_t i = 0; i < bvs.size(); ++i) {
+        if (i) js << ",";
+        js << "{\"buffer\":0,\"byteOffset\":" << bvs[i].offset << ",\"byteLength\":" << bvs[i].len;
+        if (bvs[i].target > 0) js << ",\"target\":" << bvs[i].target;
+        js << "}";
+    }
+    js << "]";
+
+    js << ",\"buffers\":[{\"byteLength\":" << bin_chunk_len << "}]}";
+
+    std::string json_str = js.str();
+    size_t json_pad = (4 - (json_str.size() % 4)) % 4;
+    json_str.append(json_pad, ' ');
+    uint32_t json_chunk_len = static_cast<uint32_t>(json_str.size());
+    uint32_t total_len = 12u + 8u + json_chunk_len + 8u + static_cast<uint32_t>(bin_chunk_len);
+
+    FILE* fp = std::fopen(path.c_str(), "wb");
+    if (!fp) return false;
+    uint32_t header[3] = {0x46546C67u, 2u, total_len};
+    std::fwrite(header, 4, 3, fp);
+    uint32_t jhdr[2] = {json_chunk_len, 0x4E4F534Au};
+    std::fwrite(jhdr, 4, 2, fp);
+    std::fwrite(json_str.data(), 1, json_chunk_len, fp);
+    uint32_t bhdr[2] = {static_cast<uint32_t>(bin_chunk_len), 0x004E4942u};
+    std::fwrite(bhdr, 4, 2, fp);
+    if (!bin.empty()) std::fwrite(bin.data(), 1, bin.size(), fp);
+    std::fclose(fp);
+    return true;
+}
+
 } // namespace axm
 
 #endif

@@ -1,0 +1,280 @@
+{
+  # AXM-BLENDER v3.0 Showcase Multi-Object Scene
+  "name": "AXM_Turbine_Studio_v3",
+  "fps": 24,
+  "duration": 2.0,
+  "floor_y": 0.0,
+  "show_floor": true,
+  "floor_color": [0.11, 0.13, 0.16],
+  "fog": {
+    "enabled": true,
+    "density": 0.0035,
+    "color": [0.06, 0.09, 0.14]
+  },
+  "camera": {
+    "eye": [38.0, 26.0, 48.0],
+    "target": [0.0, 10.5, 0.0],
+    "up": [0.0, 1.0, 0.0],
+    "fov": 36.0,
+    "anim": {
+      "eye": [
+        { "t": 0.0, "v": [42.0, 27.0, 50.0], "ease": "cubic_bezier" },
+        { "t": 1.0, "v": [26.0, 21.5, 44.0], "ease": "ease_in_out" },
+        { "t": 2.0, "v": [14.0, 18.5, 42.0], "ease": "ease_in_out" }
+      ],
+      "target": [
+        { "t": 0.0, "v": [0.0, 10.2, 0.0], "ease": "ease_in_out" },
+        { "t": 2.0, "v": [0.0, 11.4, 0.0], "ease": "ease_in_out" }
+      ],
+      "fov": [
+        { "t": 0.0, "v": 37.0, "ease": "ease_in_out" },
+        { "t": 2.0, "v": 33.0, "ease": "ease_in_out" }
+      ]
+    }
+  },
+  "lights": [
+    {
+      "name": "Key_Softbox",
+      "type": "area_rect",
+      "pos": [34.0, 42.0, 32.0],
+      "dir": [-0.58, -0.64, -0.50],
+      "color": [1.0, 0.94, 0.85],
+      "intensity": 6.5,
+      "width": 18.0,
+      "height": 14.0
+    },
+    {
+      "name": "Rim_Cyan",
+      "type": "point",
+      "pos": [-30.0, 26.0, -24.0],
+      "color": [0.32, 0.78, 1.0],
+      "intensity": 4.2,
+      "radius": 2.5
+    },
+    {
+      "name": "Overhead_Spot",
+      "type": "spot",
+      "pos": [0.0, 52.0, 10.0],
+      "dir": [0.0, -0.97, -0.22],
+      "color": [0.95, 0.98, 1.0],
+      "intensity": 5.5,
+      "spot_angle": 42.0
+    },
+    {
+      "name": "Studio_Env",
+      "type": "studio_hdri",
+      "color": [0.55, 0.70, 0.92],
+      "intensity": 0.85
+    }
+  ],
+  "objects": [
+    {
+      "name": "Pedestal_Base",
+      "dsl": "box(46, 3.0, 46) |> bevel(0.7, 2)",
+      "pos": [0.0, 1.5, 0.0],
+      "material": {
+        "albedo": [0.30, 0.32, 0.36],
+        "metallic": 0.08,
+        "roughness": 0.62,
+        "texture": "concrete",
+        "texture_scale": 0.35,
+        "bump_strength": 0.25
+      }
+    },
+    {
+      "name": "Plinth_Ring",
+      "dsl": "cylinder(14.5, 2.0, 48)",
+      "pos": [0.0, 4.08, 0.0],
+      "material": {
+        "albedo": [0.70, 0.73, 0.78],
+        "metallic": 0.90,
+        "roughness": 0.26,
+        "texture": "brushed_metal",
+        "texture_scale": 1.2,
+        "bump_strength": 0.12
+      }
+    },
+    {
+      "name": "Carbon_Housing",
+      "dsl": "extrude([[-13,-8.5],[13,-8.5],[16.5,0],[13,8.5],[-13,8.5],[-16.5,0]], 3.0)",
+      "pos": [0.0, 6.66, 0.0],
+      "material": {
+        "albedo": [0.16, 0.18, 0.21],
+        "metallic": 0.35,
+        "roughness": 0.34,
+        "clearcoat": 0.75,
+        "texture": "carbon_fiber",
+        "texture_scale": 1.6,
+        "bump_strength": 0.18
+      }
+    },
+    {
+      "name": "Rotor_Hub",
+      "dsl": "cylinder(4.0, 4.2, 32)",
+      "pos": [0.0, 10.35, 0.0],
+      "material": {
+        "albedo": [0.85, 0.88, 0.92],
+        "metallic": 0.96,
+        "roughness": 0.16,
+        "clearcoat": 0.35
+      },
+      "anim": {
+        "rot": [
+          { "t": 0.0, "v": [0.0, 0.0, 0.0], "ease": "linear" },
+          { "t": 2.0, "v": [0.0, 360.0, 0.0], "ease": "linear" }
+        ]
+      }
+    },
+    {
+      "name": "Blade_0",
+      "parent": "Rotor_Hub",
+      "dsl": "box(4.2, 0.85, 1.9) |> bevel(0.22, 2)",
+      "pos": [6.35, 0.25, 0.0],
+      "rot": [22.0, 0.0, 0.0],
+      "material": {
+        "albedo": [0.22, 0.56, 0.92],
+        "metallic": 0.88,
+        "roughness": 0.22,
+        "clearcoat": 0.65
+      }
+    },
+    {
+      "name": "Blade_1",
+      "parent": "Rotor_Hub",
+      "dsl": "box(4.2, 0.85, 1.9) |> bevel(0.22, 2)",
+      "pos": [-6.35, 0.25, 0.0],
+      "rot": [-22.0, 0.0, 0.0],
+      "material": {
+        "albedo": [0.22, 0.56, 0.92],
+        "metallic": 0.88,
+        "roughness": 0.22,
+        "clearcoat": 0.65
+      }
+    },
+    {
+      "name": "Blade_2",
+      "parent": "Rotor_Hub",
+      "dsl": "box(1.9, 0.85, 4.2) |> bevel(0.22, 2)",
+      "pos": [0.0, 0.25, 6.35],
+      "rot": [0.0, 0.0, 22.0],
+      "material": {
+        "albedo": [0.22, 0.56, 0.92],
+        "metallic": 0.88,
+        "roughness": 0.22,
+        "clearcoat": 0.65
+      }
+    },
+    {
+      "name": "Blade_3",
+      "parent": "Rotor_Hub",
+      "dsl": "box(1.9, 0.85, 4.2) |> bevel(0.22, 2)",
+      "pos": [0.0, 0.25, -6.35],
+      "rot": [0.0, 0.0, -22.0],
+      "material": {
+        "albedo": [0.22, 0.56, 0.92],
+        "metallic": 0.88,
+        "roughness": 0.22,
+        "clearcoat": 0.65
+      }
+    },
+    {
+      "name": "Energy_Core_Ring",
+      "parent": "Rotor_Hub",
+      "dsl": "torus(9.8, 0.48, 48, 16)",
+      "pos": [0.0, -1.25, 0.0],
+      "material": {
+        "albedo": [0.10, 0.90, 1.0],
+        "metallic": 0.1,
+        "roughness": 0.15,
+        "emission": [0.15, 0.92, 1.0],
+        "emission_strength": 4.2
+      },
+      "anim": {
+        "emission": [
+          { "t": 0.0, "v": 2.4, "ease": "ease_in_out" },
+          { "t": 1.0, "v": 7.5, "ease": "ease_in_out" },
+          { "t": 2.0, "v": 2.4, "ease": "ease_in_out" }
+        ]
+      }
+    },
+    {
+      "name": "Glass_Dome",
+      "dsl": "revolve([[11.3,0],[12.1,0],[12.1,4.6],[11.4,8.2],[9.1,11.2],[5.6,12.9],[2.9,13.3],[2.9,12.6],[5.3,12.2],[8.5,10.6],[10.7,7.7],[11.3,4.5],[11.3,0]], 40, 360)",
+      "pos": [0.0, 8.28, 0.0],
+      "material": {
+        "albedo": [0.92, 0.97, 1.0],
+        "metallic": 0.0,
+        "roughness": 0.04,
+        "ior": 1.50,
+        "transmission": 0.90,
+        "clearcoat": 1.0
+      }
+    },
+    {
+      "name": "Crown_Cap",
+      "dsl": "revolve([[0,0],[3.3,0],[2.7,1.1],[0,1.6]], 32, 360)",
+      "pos": [0.0, 21.70, 0.0],
+      "material": {
+        "albedo": [0.95, 0.76, 0.34],
+        "metallic": 0.95,
+        "roughness": 0.18,
+        "clearcoat": 0.3
+      },
+      "anim": {
+        "pos": [
+          { "t": 0.0, "v": [0.0, 21.70, 0.0], "ease": "ease_in_out" },
+          { "t": 1.0, "v": [0.0, 22.35, 0.0], "ease": "spring" },
+          { "t": 2.0, "v": [0.0, 21.70, 0.0], "ease": "ease_in_out" }
+        ]
+      }
+    },
+    {
+      "name": "Copper_Pipe_Left",
+      "dsl": "sweep(0.85, [[-19.2,4.0,0],[-18.6,9.2,0],[-16.6,13.6,0],[-14.2,15.5,0]], 16)",
+      "pos": [0.0, 0.0, 0.0],
+      "material": {
+        "albedo": [0.90, 0.50, 0.28],
+        "metallic": 0.94,
+        "roughness": 0.22
+      }
+    },
+    {
+      "name": "Copper_Pipe_Right",
+      "dsl": "sweep(0.85, [[19.2,4.0,0],[18.6,9.2,0],[16.6,13.6,0],[14.2,15.5,0]], 16)",
+      "pos": [0.0, 0.0, 0.0],
+      "material": {
+        "albedo": [0.90, 0.50, 0.28],
+        "metallic": 0.94,
+        "roughness": 0.22
+      }
+    },
+    {
+      "name": "Marble_Pillar_L",
+      "dsl": "cylinder(2.2, 6.2, 24) |> subdivide(1)",
+      "pos": [-17.5, 6.20, -14.0],
+      "material": {
+        "albedo": [0.88, 0.86, 0.83],
+        "metallic": 0.0,
+        "roughness": 0.28,
+        "clearcoat": 0.55,
+        "texture": "marble",
+        "texture_scale": 0.45,
+        "bump_strength": 0.08
+      }
+    },
+    {
+      "name": "Wood_Plinth_R",
+      "dsl": "box(5.0, 5.2, 5.0) |> chamfer(0.45)",
+      "pos": [17.5, 5.70, -14.0],
+      "material": {
+        "albedo": [0.68, 0.44, 0.24],
+        "metallic": 0.0,
+        "roughness": 0.42,
+        "clearcoat": 0.25,
+        "texture": "wood",
+        "texture_scale": 0.5,
+        "bump_strength": 0.16
+      }
+    }
+  ]
+}

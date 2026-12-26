@@ -1,7 +1,7 @@
 #ifndef AXM_DSL_HPP
 #define AXM_DSL_HPP
 
-#include "geometry.hpp"
+#include "cad_ops.hpp"
 #include <string>
 #include <vector>
 #include <cctype>
@@ -11,7 +11,7 @@
 namespace axm {
 
 enum class TokType {
-    IDENT, NUMBER, LPAREN, RPAREN, COMMA, PIPE_GT, END
+    IDENT, NUMBER, LPAREN, RPAREN, LBRACKET, RBRACKET, COMMA, PIPE_GT, END
 };
 
 struct Token {
@@ -69,10 +69,11 @@ private:
             }
             if (c == '(') { toks.push_back({TokType::LPAREN, "(", 0.0}); i++; continue; }
             if (c == ')') { toks.push_back({TokType::RPAREN, ")", 0.0}); i++; continue; }
+            if (c == '[') { toks.push_back({TokType::LBRACKET, "[", 0.0}); i++; continue; }
+            if (c == ']') { toks.push_back({TokType::RBRACKET, "]", 0.0}); i++; continue; }
             if (c == ',') { toks.push_back({TokType::COMMA, ",", 0.0}); i++; continue; }
             if ((c == '+' || c == '-') && i + 1 < src.size() &&
                 (std::isalpha(static_cast<unsigned char>(src[i + 1])))) {
-                // Signed face selectors like +x, -y, +z
                 size_t start = i++;
                 while (i < src.size() && (std::isalnum(static_cast<unsigned char>(src[i])) || src[i] == '_')) i++;
                 toks.push_back({TokType::IDENT, src.substr(start, i - start), 0.0});
@@ -104,6 +105,42 @@ private:
         return static_cast<float>(t.num);
     }
 
+    std::vector<Vec2> parse_points_2d() {
+        expect(TokType::LBRACKET, "expected '[' for 2D point list");
+        std::vector<Vec2> pts;
+        while (peek().type != TokType::RBRACKET && peek().type != TokType::END) {
+            expect(TokType::LBRACKET, "expected '[' for 2D point");
+            float x = parse_num();
+            expect(TokType::COMMA, "expected ',' in 2D point");
+            float y = parse_num();
+            expect(TokType::RBRACKET, "expected ']' after 2D point");
+            pts.push_back({x, y});
+            if (peek().type == TokType::COMMA) advance();
+            else break;
+        }
+        expect(TokType::RBRACKET, "expected ']' closing 2D point list");
+        return pts;
+    }
+
+    std::vector<Vec3> parse_points_3d() {
+        expect(TokType::LBRACKET, "expected '[' for 3D point list");
+        std::vector<Vec3> pts;
+        while (peek().type != TokType::RBRACKET && peek().type != TokType::END) {
+            expect(TokType::LBRACKET, "expected '[' for 3D point");
+            float x = parse_num();
+            expect(TokType::COMMA, "expected ',' in 3D point");
+            float y = parse_num();
+            expect(TokType::COMMA, "expected ',' in 3D point");
+            float z = parse_num();
+            expect(TokType::RBRACKET, "expected ']' after 3D point");
+            pts.push_back({x, y, z});
+            if (peek().type == TokType::COMMA) advance();
+            else break;
+        }
+        expect(TokType::RBRACKET, "expected ']' closing 3D point list");
+        return pts;
+    }
+
     std::string parse_selector_arg() {
         const Token& t = peek();
         if (t.type != TokType::IDENT) throw std::runtime_error("DSL expected selector identifier");
@@ -121,7 +158,7 @@ private:
         if (s == "top") return 1;
         if (s == "bottom") return 2;
         if (s == "vertical") return 4;
-        return 7; // sharp / all
+        return 7;
     }
 
     Mesh parse_primary() {
@@ -137,6 +174,33 @@ private:
         std::string name = advance().text;
         expect(TokType::LPAREN, "expected '(' after primitive");
 
+        // v3.0 CAD primitives with point arrays
+        if (name == "extrude") {
+            auto pts = parse_points_2d();
+            float height = 10.0f;
+            if (peek().type == TokType::COMMA) { advance(); height = parse_num(); }
+            expect(TokType::RPAREN, "expected ')' after extrude");
+            return make_extrude(pts, height);
+        }
+        if (name == "revolve") {
+            auto prof = parse_points_2d();
+            int segs = 32;
+            float angle = 360.0f;
+            if (peek().type == TokType::COMMA) { advance(); segs = static_cast<int>(parse_num()); }
+            if (peek().type == TokType::COMMA) { advance(); angle = parse_num(); }
+            expect(TokType::RPAREN, "expected ')' after revolve");
+            return make_revolve(prof, segs, angle);
+        }
+        if (name == "sweep") {
+            float radius = parse_num();
+            expect(TokType::COMMA, "expected ',' after sweep radius");
+            auto pts = parse_points_3d();
+            int segs = 16;
+            if (peek().type == TokType::COMMA) { advance(); segs = static_cast<int>(parse_num()); }
+            expect(TokType::RPAREN, "expected ')' after sweep");
+            return make_sweep(radius, pts, segs);
+        }
+
         std::vector<float> nums;
         while (peek().type != TokType::RPAREN && peek().type != TokType::END) {
             nums.push_back(parse_num());
@@ -145,7 +209,7 @@ private:
         }
         expect(TokType::RPAREN, "expected ')'");
 
-        if (name == "box") {
+        if (name == "box" || name == "cube") {
             float w = nums.size() > 0 ? nums[0] : 20.0f;
             float h = nums.size() > 1 ? nums[1] : w;
             float d = nums.size() > 2 ? nums[2] : w;
@@ -191,26 +255,45 @@ private:
             float r = parse_num();
             int segs = 3;
             int mask = 7;
-            if (peek().type == TokType::COMMA) {
-                advance();
-                segs = static_cast<int>(parse_num());
-            }
-            if (peek().type == TokType::COMMA) {
-                advance();
-                mask = parse_edge_mask(parse_selector_arg());
-            }
+            if (peek().type == TokType::COMMA) { advance(); segs = static_cast<int>(parse_num()); }
+            if (peek().type == TokType::COMMA) { advance(); mask = parse_edge_mask(parse_selector_arg()); }
             expect(TokType::RPAREN, "expected ')' after bevel");
             return apply_bevel(m, r, segs, mask);
+        }
+        if (op == "chamfer") {
+            float r = parse_num();
+            int segs = 1;
+            int mask = 7;
+            if (peek().type == TokType::COMMA) { advance(); segs = static_cast<int>(parse_num()); }
+            if (peek().type == TokType::COMMA) { advance(); mask = parse_edge_mask(parse_selector_arg()); }
+            expect(TokType::RPAREN, "expected ')' after chamfer");
+            return apply_chamfer(m, r, segs, mask);
         }
         if (op == "shell") {
             float thickness = parse_num();
             std::string face = "top";
-            if (peek().type == TokType::COMMA) {
-                advance();
-                face = parse_selector_arg();
-            }
+            if (peek().type == TokType::COMMA) { advance(); face = parse_selector_arg(); }
             expect(TokType::RPAREN, "expected ')' after shell");
             return apply_shell(m, thickness, face);
+        }
+        if (op == "hollow") {
+            float thickness = parse_num();
+            std::string face = "none";
+            if (peek().type == TokType::COMMA) { advance(); face = parse_selector_arg(); }
+            expect(TokType::RPAREN, "expected ')' after hollow");
+            return apply_hollow(m, thickness, face);
+        }
+        if (op == "subdivide") {
+            int levels = 1;
+            if (peek().type == TokType::NUMBER) levels = static_cast<int>(parse_num());
+            expect(TokType::RPAREN, "expected ')' after subdivide");
+            return apply_subdivide(m, levels);
+        }
+        if (op == "mirror") {
+            std::string axis = "x";
+            if (peek().type == TokType::IDENT) axis = advance().text;
+            expect(TokType::RPAREN, "expected ')' after mirror");
+            return apply_mirror(m, axis);
         }
         if (op == "cut") {
             Mesh other = parse_pipeline();
