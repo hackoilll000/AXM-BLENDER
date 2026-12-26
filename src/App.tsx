@@ -33,6 +33,7 @@ import {
   InteractionMode,
   PhysicsImpactEvent,
   PrimitiveKind,
+  RenderEngineMode,
   RenderModalState,
   SculptBrushKind,
   StudioObject,
@@ -184,6 +185,12 @@ export default function App() {
   // Custom Scene Code editor
   const [sceneCodeText, setSceneCodeText] = useState('');
 
+  // v6.0 Engine & Compositor options
+  const [renderEngine, setRenderEngine] = useState<RenderEngineMode>('hybrid');
+  const [upscale2x, setUpscale2x] = useState(true);
+  const [moviePreset, setMoviePreset] = useState(false);
+  const [cinemaBars, setCinemaBars] = useState(false);
+
   // Async busy status & modal output
   const [busyLabel, setBusyLabel] = useState<string | null>(null);
   const [statusNotice, setStatusNotice] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
@@ -315,10 +322,14 @@ export default function App() {
 
   const triggerF12Render = useCallback(async () => {
     const args: Record<string, unknown> = {
-      width: 960,
-      height: 540,
-      samples: 12,
+      width: moviePreset ? 1920 : 960,
+      height: moviePreset ? 1080 : 540,
+      samples: renderEngine === 'pathtrace' ? 12 : 8,
       bounces: 4,
+      engine: renderEngine,
+      upscale: upscale2x,
+      cinema_bars: cinemaBars,
+      ...(moviePreset ? { preset: 'movie' } : {}),
       aperture: cameraConfig.aperture,
       focus_dist: cameraConfig.focusDistance,
       shutter: cameraConfig.shutter,
@@ -333,22 +344,22 @@ export default function App() {
       args.scene = buildInlineSceneJson();
     }
 
-    const res = await callMcp('axm_render_scene', args, 'CPU Path Tracing (F12)...');
+    const res = await callMcp('axm_render_scene', args, `Rendering (${renderEngine.toUpperCase()})...`);
     if (res?.render_url) {
       const url = `${res.render_url}?t=${Date.now()}`;
       setRenderModal({
-        title: `Native Path-Trace Render (${res.render?.width}x${res.render?.height})`,
+        title: `Native ${String(res.engine || renderEngine).toUpperCase()} Render (${res.render?.width}x${res.render?.height})`,
         kind: 'image',
         url,
         stats: [
           { label: 'Render Time', value: `${Math.round(res.render?.render_ms || res.elapsed_ms || 0)} ms` },
-          { label: 'Samples', value: `${res.render?.samples || 12} SPP (A-Trous)` },
+          { label: 'Engine', value: `${String(res.engine || renderEngine)}${res.upscale_2x ? ' + 2x CAS' : ''}` },
           { label: 'Triangles', value: `${res.total_tri_count || 0}` },
           { label: 'Peak Memory', value: `${Number(res.peak_rss_mb || 0).toFixed(1)} MB` },
         ],
       });
     }
-  }, [activeSceneFile, buildInlineSceneJson, callMcp, cameraConfig, physicsImpacts.length, timelineSec]);
+  }, [activeSceneFile, buildInlineSceneJson, callMcp, cameraConfig, cinemaBars, moviePreset, physicsImpacts.length, renderEngine, timelineSec, upscale2x]);
 
   // Global keyboard shortcuts (F12 render, Ctrl+Z undo, Ctrl+Y redo)
   useEffect(() => {
@@ -496,25 +507,31 @@ export default function App() {
   };
 
   const runExportFormat = async (format: 'glb' | 'stl' | 'obj' | 'kineta') => {
-    const dsl = selectedObj?.dsl || pipeDsl;
     const ext = format === 'kineta' ? '.kineta.json' : `.${format}`;
     const outName = `axm_export_${Date.now()}${ext}`;
+    const exportArgs: Record<string, unknown> = activeSceneFile
+      ? { scene_file: activeSceneFile, format, output: outName }
+      : { dsl: selectedObj?.dsl || pipeDsl, format, output: outName };
+
     const data = await callMcp(
       'axm_export_model',
-      { dsl, format, output: outName },
+      exportArgs,
       `Exporting verified ${format.toUpperCase()}...`,
     );
     if (data?.download_url) {
       if (data.topology) setTopology(data.topology);
+      const vertCount = data.topology?.vert_count ?? data.total_vert_count ?? 0;
+      const triCount = data.topology?.tri_count ?? data.total_tri_count ?? 0;
+      const isWatertight = data.topology ? data.topology.is_watertight : Boolean(data.all_watertight);
       setRenderModal({
         title: `Verified ${format.toUpperCase()} Export Ready`,
         kind: 'export',
         url: data.download_url,
         stats: [
           { label: 'Format', value: format.toUpperCase() },
-          { label: 'Vertices', value: `${data.topology?.vert_count || 0}` },
-          { label: 'Triangles', value: `${data.topology?.tri_count || 0}` },
-          { label: 'Watertight', value: data.topology?.is_watertight ? 'Yes (0 open edges)' : 'Open' },
+          { label: 'Vertices', value: `${vertCount}` },
+          { label: 'Triangles', value: `${triCount}` },
+          { label: 'Watertight', value: isWatertight ? 'Yes (0 open edges)' : 'Open' },
         ],
       });
     }
@@ -543,22 +560,26 @@ export default function App() {
 
   const runCinemaVideo = async () => {
     const args: Record<string, unknown> = {
-      width: 640,
-      height: 360,
-      frames: Math.min(60, totalFrames),
-      fps,
-      samples: 3,
+      width: moviePreset ? 1920 : 640,
+      height: moviePreset ? 1080 : 360,
+      frames: Math.min(moviePreset ? 36 : 60, totalFrames),
+      fps: moviePreset ? 60 : fps,
+      samples: renderEngine === 'raster' ? 1 : 3,
       bounces: 3,
+      engine: renderEngine,
+      upscale: upscale2x,
+      cinema_bars: cinemaBars,
+      ...(moviePreset ? { preset: 'movie' } : {}),
       aperture: cameraConfig.aperture,
       focus_dist: cameraConfig.focusDistance,
       shutter: cameraConfig.shutter,
-      output: 'studio_cinema_v4.mp4',
+      output: 'studio_cinema_v6.mp4',
       export_glb: false,
     };
     if (activeSceneFile) args.scene_file = activeSceneFile;
     else args.scene = buildInlineSceneJson();
 
-    const data = await callMcp('axm_render_cinema_video', args, 'Encoding H.264 Cinema Video (MP4)...');
+    const data = await callMcp('axm_render_cinema_video', args, `Encoding H.264 Video (${renderEngine.toUpperCase()})...`);
     if (data?.video_url) {
       setRenderModal({
         title: 'H.264 yuv420p Cinema Video Render',
@@ -660,15 +681,19 @@ export default function App() {
         'axm_render_scene',
         {
           scene: parsed,
-          width: 960,
-          height: 540,
-          samples: 10,
+          width: moviePreset ? 1920 : 960,
+          height: moviePreset ? 1080 : 540,
+          samples: renderEngine === 'pathtrace' ? 10 : 6,
           bounces: 4,
+          engine: renderEngine,
+          upscale: upscale2x,
+          cinema_bars: cinemaBars,
+          ...(moviePreset ? { preset: 'movie' } : {}),
           output: 'custom_scene_render.png',
           export_glb: true,
           glb_output: 'custom_scene.glb',
         },
-        'Path Tracing Custom Scene JSON...',
+        `Rendering Custom Scene JSON (${renderEngine.toUpperCase()})...`,
       );
       if (data?.glb_url) setActiveGlbUrl(`${data.glb_url}?t=${Date.now()}`);
       if (data?.render_url) {
@@ -882,9 +907,17 @@ export default function App() {
                   <button
                     onClick={() => selectedObj && updateSelected({ subdivisions: Math.min(4, selectedObj.subdivisions + 1) })}
                     disabled={!selectedObj || selectedObj.subdivisions >= 4}
-                    className="px-2.5 py-1.5 bg-[#0f1115] border border-[#262b36] disabled:opacity-40 rounded text-[11px] hover:border-slate-500 cursor-pointer whitespace-nowrap"
+                    className="px-2 py-1.5 bg-[#0f1115] border border-[#262b36] disabled:opacity-40 rounded text-[11px] hover:border-slate-500 cursor-pointer whitespace-nowrap"
                   >
                     +Detail
+                  </button>
+                  <button
+                    onClick={() => void viewportRef.current?.displaceSelected(0.08, 2.4)}
+                    disabled={!selectedObj}
+                    className="px-2 py-1.5 bg-[#0f1115] border border-[#262b36] disabled:opacity-40 rounded text-[11px] hover:border-slate-500 cursor-pointer whitespace-nowrap"
+                    title="Apply Procedural 3D Noise Displacement"
+                  >
+                    Noise
                   </button>
                 </div>
 
@@ -1090,7 +1123,54 @@ export default function App() {
                 {!dockCollapsed && (
                   <div className="px-4 py-2.5 space-y-2">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <div className="flex items-center bg-[#0f1115] border border-[#262b36] rounded p-0.5 text-[11px]">
+                          {(['hybrid', 'raster', 'pathtrace'] as RenderEngineMode[]).map((eng) => (
+                            <button
+                              key={eng}
+                              onClick={() => setRenderEngine(eng)}
+                              className={`px-2 py-1 rounded capitalize cursor-pointer transition-colors ${
+                                renderEngine === eng
+                                  ? 'bg-[#e87d0d] text-white font-medium'
+                                  : 'text-slate-400 hover:text-slate-200'
+                              }`}
+                            >
+                              {eng}
+                            </button>
+                          ))}
+                        </div>
+
+                        <button
+                          onClick={() => setUpscale2x((u) => !u)}
+                          className={`px-2.5 py-1 rounded border text-[11px] font-medium cursor-pointer whitespace-nowrap ${
+                            upscale2x
+                              ? 'bg-[#e87d0d]/20 border-[#e87d0d] text-orange-300'
+                              : 'bg-[#0f1115] border-[#262b36] text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          2x Upscale
+                        </button>
+                        <button
+                          onClick={() => setMoviePreset((m) => !m)}
+                          className={`px-2.5 py-1 rounded border text-[11px] font-medium cursor-pointer whitespace-nowrap ${
+                            moviePreset
+                              ? 'bg-[#e87d0d]/20 border-[#e87d0d] text-orange-300'
+                              : 'bg-[#0f1115] border-[#262b36] text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          1080p60 Movie
+                        </button>
+                        <button
+                          onClick={() => setCinemaBars((b) => !b)}
+                          className={`px-2.5 py-1 rounded border text-[11px] font-medium cursor-pointer whitespace-nowrap ${
+                            cinemaBars
+                              ? 'bg-[#e87d0d]/20 border-[#e87d0d] text-orange-300'
+                              : 'bg-[#0f1115] border-[#262b36] text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          2.39:1
+                        </button>
+
                         <button
                           onClick={() => void runPreviewGrid()}
                           disabled={Boolean(busyLabel)}

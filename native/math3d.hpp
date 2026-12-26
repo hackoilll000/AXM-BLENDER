@@ -443,6 +443,51 @@ struct Mat4 {
     }
 };
 
+// 6-Plane Camera View Frustum for fast AABB culling
+struct Frustum {
+    Vec4 planes[6]; // inward normals: (nx, ny, nz, d) where dot(p, n) + d >= 0 is inside
+
+    static Frustum build(const Vec3& eye, const Vec3& fwd_in, const Vec3& right_in, const Vec3& up_in,
+                         float fov_deg, float aspect, float znear = 0.05f, float zfar = 5000.0f) {
+        Frustum fr;
+        Vec3 fwd = normalize(fwd_in);
+        Vec3 right = normalize(right_in);
+        Vec3 up = normalize(up_in);
+        float tan_y = std::tan(fov_deg * static_cast<float>(PI / 360.0));
+        float tan_x = tan_y * std::max(0.1f, aspect);
+
+        auto make_plane = [](const Vec3& n_in, const Vec3& pt) -> Vec4 {
+            Vec3 n = normalize(n_in);
+            return {n.x, n.y, n.z, -dot(n, pt)};
+        };
+
+        // Slight margin (1.03x) preserves edge triangles cleanly
+        float tx = tan_x * 1.03f;
+        float ty = tan_y * 1.03f;
+        fr.planes[0] = make_plane(fwd * tx + right, eye);  // Left
+        fr.planes[1] = make_plane(fwd * tx - right, eye);  // Right
+        fr.planes[2] = make_plane(fwd * ty + up, eye);     // Bottom
+        fr.planes[3] = make_plane(fwd * ty - up, eye);     // Top
+        fr.planes[4] = make_plane(fwd, eye + fwd * znear); // Near
+        fr.planes[5] = make_plane(-fwd, eye + fwd * zfar); // Far
+        return fr;
+    }
+
+    bool intersects_aabb(const AABB& b) const {
+        if (!std::isfinite(b.bmin.x)) return false;
+        for (int i = 0; i < 6; ++i) {
+            const Vec4& pl = planes[i];
+            Vec3 pv{
+                pl.x >= 0.0f ? b.bmax.x : b.bmin.x,
+                pl.y >= 0.0f ? b.bmax.y : b.bmin.y,
+                pl.z >= 0.0f ? b.bmax.z : b.bmin.z
+            };
+            if (pl.x * pv.x + pl.y * pv.y + pl.z * pv.z + pl.w < 0.0f) return false;
+        }
+        return true;
+    }
+};
+
 } // namespace axm
 
 #endif

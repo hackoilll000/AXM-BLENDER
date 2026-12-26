@@ -18,10 +18,12 @@ import {
   exportMeshToObjText,
   VertexAdjacency,
 } from '../utils/sculptEngine';
+import { applyWebGPUDisplacement } from '../utils/webgpuCompute';
 
 export interface StudioViewportHandle {
   undoSculpt: () => boolean;
   redoSculpt: () => boolean;
+  displaceSelected: (amplitude?: number, frequency?: number) => Promise<'webgpu' | 'cpu' | null>;
   exportSelectedObj: () => { filename: string; text: string } | null;
   getCameraSnapshot: () => { eye: [number, number, number]; target: [number, number, number] };
   setCameraPreset: (preset: 'front' | 'side' | 'top' | 'iso') => void;
@@ -184,6 +186,23 @@ export const StudioViewport = React.forwardRef<StudioViewportHandle, StudioViewp
       notifyHistory();
       requestRenderRef.current();
       return true;
+    },
+    async displaceSelected(amplitude = 0.08, frequency = 2.4) {
+      const selId = propsRef.current.selectedId;
+      if (!selId) return null;
+      const mesh = meshMapRef.current.get(selId);
+      if (!mesh) return null;
+      const posAttr = mesh.geometry.getAttribute('position') as THREE.BufferAttribute;
+      undoStackRef.current.push({
+        objectId: selId,
+        positions: new Float32Array(posAttr.array as Float32Array),
+      });
+      if (undoStackRef.current.length > 20) undoStackRef.current.shift();
+      redoStackRef.current = [];
+      const backend = await applyWebGPUDisplacement(mesh.geometry, amplitude, frequency, Date.now() % 100);
+      notifyHistory();
+      requestRenderRef.current();
+      return backend;
     },
     exportSelectedObj() {
       const selId = propsRef.current.selectedId;

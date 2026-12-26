@@ -10,6 +10,7 @@
 #include "textures.hpp"
 #include "importers.hpp"
 #include "physics.hpp"
+#include "lod.hpp"
 #include <vector>
 #include <string>
 #include <unordered_map>
@@ -227,6 +228,28 @@ struct SceneObject {
     bool deforming = false;
     std::vector<std::vector<Vec3>> cloth_frames;
 
+    // v5.0 Skeletal Rigging & Linear Blend Skinning
+    SkeletonConfig skeleton;
+    std::vector<SkinInfluence> skin_weights;
+    std::vector<Vec3> rest_verts;
+    bool skinned = false;
+
+    // v6.0 3-Level Auto-LOD (LOD0 = mesh/blas, LOD1 = lod_meshes[0], LOD2 = lod_meshes[1])
+    Mesh lod_meshes[2];
+    BVH lod_blas[2];
+    bool has_lods = false;
+
+    const Mesh& get_lod_mesh(int lod) const {
+        if (has_lods && lod == 1 && !lod_meshes[0].tris.empty()) return lod_meshes[0];
+        if (has_lods && lod >= 2 && !lod_meshes[1].tris.empty()) return lod_meshes[1];
+        return mesh;
+    }
+    const BVH& get_lod_blas(int lod) const {
+        if (has_lods && lod == 1 && !lod_blas[0].nodes.empty()) return lod_blas[0];
+        if (has_lods && lod >= 2 && !lod_blas[1].nodes.empty()) return lod_blas[1];
+        return blas;
+    }
+
     bool visible = true;
     float visible_start = -1.0f;
     float visible_end = 1e9f;
@@ -240,6 +263,25 @@ struct SceneObject {
     Mat4 world_mat;
     Mat4 inv_world_mat;
     AABB world_bounds;
+};
+
+// Lightweight Instance sharing a single master Mesh + BLAS + Auto-LODs
+struct SceneInstance {
+    std::string name = "Instance";
+    int master_obj_idx = -1;
+    Vec3 pos{0, 0, 0};
+    Vec3 rot_deg{0, 0, 0};
+    Vec3 scale{1, 1, 1};
+    bool visible = true;
+    bool cur_visible = true;
+    Mat4 world_mat;
+    Mat4 inv_world_mat;
+    AABB world_bounds;
+};
+
+struct TLASRef {
+    int is_inst = 0; // 0 = SceneObject, 1 = SceneInstance
+    int index = 0;
 };
 
 struct TLASNode {
@@ -273,23 +315,27 @@ struct Scene {
     SceneCameraConfig camera;
     std::vector<SceneLight> lights;
     std::vector<SceneObject> objects;
+    std::vector<SceneInstance> instances;
     std::unordered_map<std::string, int> name_to_idx;
 
-    // v4.0 Physics, Particles & IK
+    // v4.0-v5.0 Physics, Particles, Fluid & IK
     PhysicsWorldSettings physics;
     std::vector<ParticleEmitterConfig> emitters;
     std::vector<IKChainConfig> ik_chains;
     std::vector<PhysicsImpactEvent> impact_events;
     std::vector<std::vector<SimulatedParticle>> particle_frames;
     std::vector<SimulatedParticle> cur_particles;
+    FluidEmitterConfig fluid;
+    std::vector<FluidFrame> fluid_frames;
+    FluidFrame cur_fluid;
     int simulated_frames = 0;
 
     std::vector<TLASNode> tlas_nodes;
-    std::vector<int> tlas_order;
+    std::vector<TLASRef> tlas_order;
     AABB scene_bounds;
 
     bool has_simulation_work() const {
-        if (physics.enabled || !emitters.empty()) return true;
+        if (physics.enabled || !emitters.empty() || fluid.enabled) return true;
         for (const auto& o : objects) {
             if (o.rb.enabled || o.cloth.enabled || o.fracture_pieces > 1) return true;
         }
@@ -319,8 +365,30 @@ struct Scene {
                 o.parent_idx = name_to_idx[o.parent];
                 objects[o.parent_idx].children.push_back(static_cast<int>(i));
             }
+            if (o.skeleton.enabled && !o.skeleton.bones.empty()) {
+                finalize_skeleton_hierarchy(o.skeleton);
+                o.rest_verts = o.mesh.verts;
+                if (o.skin_weights.size() != o.mesh.verts.size()) {
+                    o.skin_weights = compute_auto_skin_weights(o.skeleton, o.rest_verts);
+                }
+                o.skinned = true;
+            }
             o.topo = check_topology(o.mesh);
             o.blas.build(o.mesh);
+
+            // Build 3-level Auto-LOD when mesh has enough triangles to benefit
+            if (o.mesh.tris.size() >= 96 && !o.deforming && !o.skinned) {
+                int vcnt = std::max(8, static_cast<int>(o.mesh.verts.size()));
+                int g1 = std::clamp(static_cast<int>(std::cbrt(vcnt * 0.45)), 8, 28);
+                int g2 = std::clamp(static_cast<int>(std::cbrt(vcnt * 0.16)), 5, 16);
+                o.lod_meshes[0] = decimate_mesh_cluster(o.mesh, g1);
+                o.lod_meshes[1] = decimate_mesh_cluster(o.mesh, g2);
+                o.lod_blas[0].build(o.lod_meshes[0]);
+                o.lod_blas[1].build(o.lod_meshes[1]);
+                o.has_lods = true;
+            } else {
+                o.has_lods = false;
+            }
         }
         evaluate_at_time(0.0f);
     }
@@ -345,6 +413,15 @@ struct Scene {
                     o.mesh.recompute_bounds_and_normals();
                     o.blas.build(o.mesh);
                 }
+            }
+        }
+
+        // 1b. Update skeletal LBS deformation for rigged meshes
+        for (auto& o : objects) {
+            if (o.skinned && !o.rest_verts.empty()) {
+                deform_skinned_mesh_lbs(o.skeleton, t_sec, o.rest_verts, o.skin_weights, o.mesh.verts);
+                o.mesh.recompute_bounds_and_normals();
+                o.blas.build(o.mesh);
             }
         }
 
@@ -393,7 +470,21 @@ struct Scene {
         };
         for (int i = 0; i < n; ++i) solve(solve, i, 0);
 
-        // 4. Interpolate simulated particles at t_sec
+        // 3b. Evaluate shared-mesh SceneInstances
+        #pragma omp parallel for schedule(static) if(instances.size() > 256)
+        for (size_t ii = 0; ii < instances.size(); ++ii) {
+            auto& inst = instances[ii];
+            if (inst.master_obj_idx < 0 || inst.master_obj_idx >= n) {
+                inst.cur_visible = false;
+                continue;
+            }
+            inst.cur_visible = inst.visible;
+            inst.world_mat = Mat4::from_trs(inst.pos, inst.rot_deg, inst.scale);
+            inst.inv_world_mat = inst.world_mat.inverse_affine();
+            inst.world_bounds = inst.world_mat.transform_aabb(objects[inst.master_obj_idx].mesh.bounds);
+        }
+
+        // 4. Interpolate simulated particles & fluid grid at t_sec
         cur_particles.clear();
         if (!particle_frames.empty()) {
             float u = duration_sec > 1e-5f ? std::clamp(t_sec / duration_sec, 0.0f, 1.0f) : 0.0f;
@@ -401,18 +492,37 @@ struct Scene {
             size_t f0 = static_cast<size_t>(std::round(fpos));
             if (f0 < particle_frames.size()) cur_particles = particle_frames[f0];
         }
+        cur_fluid = FluidFrame{};
+        if (fluid.enabled && !fluid_frames.empty()) {
+            float u = duration_sec > 1e-5f ? std::clamp(t_sec / duration_sec, 0.0f, 1.0f) : 0.0f;
+            float fpos = u * static_cast<float>(fluid_frames.size() - 1);
+            size_t f0 = static_cast<size_t>(std::round(fpos));
+            if (f0 < fluid_frames.size()) cur_fluid = fluid_frames[f0];
+        }
 
         rebuild_tlas();
+    }
+
+    const AABB& ref_bounds(TLASRef ref) const {
+        return ref.is_inst ? instances[ref.index].world_bounds : objects[ref.index].world_bounds;
     }
 
     void rebuild_tlas() {
         tlas_nodes.clear();
         tlas_order.clear();
         scene_bounds = AABB{};
+        tlas_order.reserve(objects.size() + instances.size());
         for (int i = 0; i < static_cast<int>(objects.size()); ++i) {
             if (!objects[i].cur_visible || objects[i].mesh.tris.empty()) continue;
-            tlas_order.push_back(i);
+            tlas_order.push_back({0, i});
             scene_bounds.expand(objects[i].world_bounds);
+        }
+        for (int i = 0; i < static_cast<int>(instances.size()); ++i) {
+            const auto& inst = instances[i];
+            if (!inst.cur_visible || inst.master_obj_idx < 0 || inst.master_obj_idx >= static_cast<int>(objects.size())) continue;
+            if (objects[inst.master_obj_idx].mesh.tris.empty()) continue;
+            tlas_order.push_back({1, i});
+            scene_bounds.expand(inst.world_bounds);
         }
         if (tlas_order.empty()) return;
         tlas_nodes.reserve(tlas_order.size() * 2 + 1);
@@ -435,10 +545,12 @@ struct Scene {
             if (!node.bounds.hit_dist(wr, 1e-4f, best.t, bt)) continue;
             if (node.count > 0) {
                 for (int i = 0; i < node.count; ++i) {
-                    int oid = tlas_order[node.left_or_first + i];
+                    TLASRef ref = tlas_order[node.left_or_first + i];
+                    int oid = ref.is_inst ? instances[ref.index].master_obj_idx : ref.index;
+                    const Mat4& inv_w = ref.is_inst ? instances[ref.index].inv_world_mat : objects[oid].inv_world_mat;
                     const SceneObject& obj = objects[oid];
-                    Vec3 lo = obj.inv_world_mat.transform_point(wr.origin);
-                    Vec3 ld_raw = obj.inv_world_mat.transform_vector(wr.dir);
+                    Vec3 lo = inv_w.transform_point(wr.origin);
+                    Vec3 ld_raw = inv_w.transform_vector(wr.dir);
                     float ld_len = length(ld_raw);
                     if (ld_len < 1e-8f) continue;
                     Ray lr(lo, ld_raw / ld_len);
@@ -456,7 +568,7 @@ struct Scene {
                             best.tri_idx = hr.tri_idx;
                             best.local_point = hr.point;
                             best.world_point = wr.origin + wr.dir * world_t;
-                            best.world_normal = obj.inv_world_mat.transform_normal_from_inv(hr.normal);
+                            best.world_normal = inv_w.transform_normal_from_inv(hr.normal);
 
                             if (obj.mesh.uvs.size() == obj.mesh.verts.size() && hr.tri_idx >= 0) {
                                 const auto& tr = obj.mesh.tris[hr.tri_idx];
@@ -467,7 +579,6 @@ struct Scene {
                                 best.uv = {w * u0.x + hr.u * u1.x + hr.v * u2.x,
                                            w * u0.y + hr.u * u1.y + hr.v * u2.y};
                             } else {
-                                // Smooth triplanar fallback
                                 Vec3 wn = best.world_normal;
                                 if (std::fabs(wn.y) >= std::fabs(wn.x) && std::fabs(wn.y) >= std::fabs(wn.z)) {
                                     best.uv = {hr.point.x * 0.1f, hr.point.z * 0.1f};
@@ -499,10 +610,13 @@ struct Scene {
             if (!node.bounds.hit(wr, 1e-4f, tmax)) continue;
             if (node.count > 0) {
                 for (int i = 0; i < node.count; ++i) {
-                    const SceneObject& obj = objects[tlas_order[node.left_or_first + i]];
+                    TLASRef ref = tlas_order[node.left_or_first + i];
+                    int oid = ref.is_inst ? instances[ref.index].master_obj_idx : ref.index;
+                    const Mat4& inv_w = ref.is_inst ? instances[ref.index].inv_world_mat : objects[oid].inv_world_mat;
+                    const SceneObject& obj = objects[oid];
                     if (obj.mesh.mat.transmission > 0.7f) continue;
-                    Vec3 lo = obj.inv_world_mat.transform_point(wr.origin);
-                    Vec3 ld_raw = obj.inv_world_mat.transform_vector(wr.dir);
+                    Vec3 lo = inv_w.transform_point(wr.origin);
+                    Vec3 ld_raw = inv_w.transform_vector(wr.dir);
                     float ld_len = length(ld_raw);
                     if (ld_len < 1e-8f) continue;
                     Ray lr(lo, ld_raw / ld_len);
@@ -521,12 +635,12 @@ private:
     void build_tlas_node(int nid, int first, int count) {
         AABB total, cb;
         for (int i = 0; i < count; ++i) {
-            const AABB& b = objects[tlas_order[first + i]].world_bounds;
+            const AABB& b = ref_bounds(tlas_order[first + i]);
             total.expand(b);
             cb.expand(b.center());
         }
         tlas_nodes[nid].bounds = total;
-        if (count <= 2) {
+        if (count <= 4) {
             tlas_nodes[nid].left_or_first = first;
             tlas_nodes[nid].count = count;
             return;
@@ -534,8 +648,8 @@ private:
         int axis = cb.longest_axis();
         int mid = first + count / 2;
         std::nth_element(tlas_order.begin() + first, tlas_order.begin() + mid, tlas_order.begin() + first + count,
-            [&](int a, int b) {
-                return objects[a].world_bounds.center()[axis] < objects[b].world_bounds.center()[axis];
+            [&](TLASRef a, TLASRef b) {
+                return ref_bounds(a).center()[axis] < ref_bounds(b).center()[axis];
             });
         int left = static_cast<int>(tlas_nodes.size());
         tlas_nodes.emplace_back();
@@ -676,8 +790,20 @@ inline Material read_material(const JsonValue& jm, const std::string& obj_name) 
 
 } // namespace scene_io_detail
 
+inline Scene load_scene_from_json(const JsonValue& root, bool run_physics_if_present = true);
+
 inline Scene load_scene_from_file(const std::string& path, bool run_physics_if_present = true) {
     JsonValue root = load_json_file(path);
+    return load_scene_from_json(root, run_physics_if_present);
+}
+
+inline Scene load_scene_from_json_str(const std::string& json_text, bool run_physics_if_present = true) {
+    JsonParser p(json_text);
+    JsonValue root = p.parse();
+    return load_scene_from_json(root, run_physics_if_present);
+}
+
+inline Scene load_scene_from_json(const JsonValue& root, bool run_physics_if_present) {
     if (!root.is_obj()) throw std::runtime_error("Scene root must be a JSON object");
 
     Scene sc;
@@ -705,6 +831,27 @@ inline Scene load_scene_from_file(const std::string& path, bool run_physics_if_p
         sc.fog.height_falloff = std::max(0.0f, jf.get("height_falloff").as_f(sc.fog.height_falloff));
         sc.fog.scatter_albedo = scene_io_detail::read_vec3(jf.get("scatter_albedo"), sc.fog.scatter_albedo);
         sc.fog.volumetric_steps = std::clamp(jf.get("volumetric_steps").as_i(sc.fog.volumetric_steps), 0, 32);
+    }
+
+    const JsonValue& jfl = root.has("fluid_emitter") ? root.get("fluid_emitter") : root.get("fluid");
+    if (jfl.is_obj()) {
+        sc.fluid.enabled = jfl.has("enabled") ? jfl.get("enabled").as_b(true) : true;
+        sc.fluid.name = jfl.get("name").as_s("SmokeFire");
+        sc.fluid.bounds_min = scene_io_detail::read_vec3(jfl.get("bounds_min"), sc.fluid.bounds_min);
+        sc.fluid.bounds_max = scene_io_detail::read_vec3(jfl.get("bounds_max"), sc.fluid.bounds_max);
+        sc.fluid.source_pos = scene_io_detail::read_vec3(jfl.get("source_pos"), sc.fluid.source_pos);
+        sc.fluid.source_radius = jfl.get("source_radius").as_f(sc.fluid.source_radius);
+        sc.fluid.buoyancy = jfl.get("buoyancy").as_f(sc.fluid.buoyancy);
+        sc.fluid.dissipation = jfl.get("dissipation").as_f(sc.fluid.dissipation);
+        sc.fluid.temp_decay = jfl.get("temp_decay").as_f(sc.fluid.temp_decay);
+        sc.fluid.turbulence = jfl.get("turbulence").as_f(sc.fluid.turbulence);
+        sc.fluid.smoke_color = scene_io_detail::read_vec3(jfl.get("smoke_color"), sc.fluid.smoke_color);
+        sc.fluid.fire_color = scene_io_detail::read_vec3(jfl.get("fire_color"), sc.fluid.fire_color);
+        sc.fluid.fire_intensity = jfl.get("fire_intensity").as_f(sc.fluid.fire_intensity);
+        sc.fluid.density_scale = jfl.get("density_scale").as_f(sc.fluid.density_scale);
+        sc.fluid.nx = std::clamp(jfl.get("nx").as_i(sc.fluid.nx), 10, 36);
+        sc.fluid.ny = std::clamp(jfl.get("ny").as_i(sc.fluid.ny), 12, 48);
+        sc.fluid.nz = std::clamp(jfl.get("nz").as_i(sc.fluid.nz), 10, 36);
     }
 
     if (root.has("camera") && root.get("camera").is_obj()) {
@@ -752,8 +899,20 @@ inline Scene load_scene_from_file(const std::string& path, bool run_physics_if_p
     if (!root.has("objects") || !root.get("objects").is_arr() || root.get("objects").arr.empty()) {
         throw std::runtime_error("Scene must contain a non-empty 'objects' array");
     }
+
+    struct PendingInstEntry {
+        std::string master_name;
+        const JsonValue* node = nullptr;
+    };
+    std::vector<PendingInstEntry> pending_instances;
+
     for (const auto& jo : root.get("objects").arr) {
         if (!jo.is_obj()) continue;
+        if (jo.has("instance_of") && !jo.get("instance_of").as_s("").empty()) {
+            pending_instances.push_back({jo.get("instance_of").as_s(""), &jo});
+            continue;
+        }
+
         SceneObject o;
         o.name = jo.get("name").as_s("Object_" + std::to_string(sc.objects.size()));
         o.parent = jo.get("parent").as_s("");
@@ -792,6 +951,27 @@ inline Scene load_scene_from_file(const std::string& path, bool run_physics_if_p
             o.anim.scale = scene_io_detail::read_vec3_track(ja.get("scale"));
             o.anim.emission_strength = scene_io_detail::read_float_track(ja.get("emission"));
         }
+        if (jo.has("skeleton") && jo.get("skeleton").is_obj()) {
+            const auto& jsk = jo.get("skeleton");
+            o.skeleton.enabled = jsk.has("enabled") ? jsk.get("enabled").as_b(true) : true;
+            o.skeleton.influence_radius = jsk.get("influence_radius").as_f(8.0f);
+            if (jsk.has("bones") && jsk.get("bones").is_arr()) {
+                for (const auto& jb : jsk.get("bones").arr) {
+                    if (!jb.is_obj()) continue;
+                    Bone b;
+                    b.name = jb.get("name").as_s("Bone_" + std::to_string(o.skeleton.bones.size()));
+                    b.parent = jb.get("parent").as_s("");
+                    b.head = scene_io_detail::read_vec3(jb.get("head"), {0, 0, 0});
+                    b.tail = scene_io_detail::read_vec3(jb.get("tail"), {0, 10, 0});
+                    b.bind_rot_deg = scene_io_detail::read_vec3(jb.get("rot").is_arr() ? jb.get("rot") : jb.get("bind_rot"), {0, 0, 0});
+                    if (jb.has("anim") && jb.get("anim").is_obj()) {
+                        b.rot_anim = scene_io_detail::read_vec3_track(jb.get("anim").get("rot"));
+                        b.pos_anim = scene_io_detail::read_vec3_track(jb.get("anim").get("pos"));
+                    }
+                    o.skeleton.bones.push_back(std::move(b));
+                }
+            }
+        }
         if (jo.has("fracture")) {
             const auto& jfr = jo.get("fracture");
             if (jfr.is_num()) o.fracture_pieces = jfr.as_i(0);
@@ -828,6 +1008,96 @@ inline Scene load_scene_from_file(const std::string& path, bool run_physics_if_p
             o.cloth.damping = jcl.get("damping").as_f(0.025f);
         }
         sc.objects.push_back(std::move(o));
+    }
+
+    if (root.has("instances") && root.get("instances").is_arr()) {
+        for (const auto& ji : root.get("instances").arr) {
+            if (!ji.is_obj()) continue;
+            std::string mname = ji.get("instance_of").as_s(ji.get("master").as_s(""));
+            if (!mname.empty()) pending_instances.push_back({mname, &ji});
+        }
+    }
+
+    if (sc.objects.empty()) {
+        throw std::runtime_error("Scene must define at least one master object");
+    }
+
+    auto find_master_idx = [&](const std::string& name) -> int {
+        for (size_t i = 0; i < sc.objects.size(); ++i) {
+            if (sc.objects[i].name == name) return static_cast<int>(i);
+        }
+        return -1;
+    };
+
+    for (const auto& pe : pending_instances) {
+        int mid = find_master_idx(pe.master_name);
+        if (mid < 0 || !pe.node) continue;
+        const JsonValue& jn = *pe.node;
+        std::string bname = jn.get("name").as_s(pe.master_name + "_Inst");
+        bool vis = jn.has("visible") ? jn.get("visible").as_b(true) : true;
+
+        if (jn.has("transforms") && jn.get("transforms").is_arr()) {
+            const auto& arr = jn.get("transforms").arr;
+            sc.instances.reserve(sc.instances.size() + arr.size());
+            for (size_t k = 0; k < arr.size(); ++k) {
+                const auto& jt = arr[k];
+                if (!jt.is_obj()) continue;
+                SceneInstance si;
+                si.name = bname + "_" + std::to_string(k);
+                si.master_obj_idx = mid;
+                si.pos = scene_io_detail::read_vec3(jt.get("pos").is_arr() ? jt.get("pos") : jt.get("position"), {0, 0, 0});
+                si.rot_deg = scene_io_detail::read_vec3(jt.get("rot").is_arr() ? jt.get("rot") : jt.get("rotation"), {0, 0, 0});
+                si.scale = scene_io_detail::read_vec3(jt.get("scale"), {1, 1, 1});
+                si.visible = jt.has("visible") ? jt.get("visible").as_b(vis) : vis;
+                sc.instances.push_back(std::move(si));
+            }
+        } else if (jn.has("grid") && jn.get("grid").is_obj()) {
+            const auto& jg = jn.get("grid");
+            int gnx = std::clamp(jg.get("nx").as_i(10), 1, 250);
+            int gny = std::clamp(jg.get("ny").as_i(1), 1, 100);
+            int gnz = std::clamp(jg.get("nz").as_i(10), 1, 250);
+            Vec3 spacing = scene_io_detail::read_vec3(jg.get("spacing"), {12, 12, 12});
+            Vec3 origin = scene_io_detail::read_vec3(jg.get("origin"), {0, 0, 0});
+            Vec3 gscale = scene_io_detail::read_vec3(jg.get("scale"), {1, 1, 1});
+            Vec3 grot = scene_io_detail::read_vec3(jg.get("rot"), {0, 0, 0});
+            float jitter = jg.get("jitter").as_f(0.0f);
+            uint32_t seed = static_cast<uint32_t>(jg.get("seed").as_i(77));
+            Rng rng(seed, 1ULL);
+            size_t total_g = static_cast<size_t>(gnx) * gny * gnz;
+            sc.instances.reserve(sc.instances.size() + total_g);
+            float ox = -0.5f * static_cast<float>(gnx - 1) * spacing.x;
+            float oz = -0.5f * static_cast<float>(gnz - 1) * spacing.z;
+            for (int iy = 0; iy < gny; ++iy) {
+                for (int iz = 0; iz < gnz; ++iz) {
+                    for (int ix = 0; ix < gnx; ++ix) {
+                        SceneInstance si;
+                        si.master_obj_idx = mid;
+                        si.visible = vis;
+                        Vec3 jvec{0, 0, 0};
+                        float ry = 0.0f;
+                        if (jitter > 1e-5f) {
+                            jvec = {(rng.next_f32() - 0.5f) * jitter * spacing.x,
+                                    0.0f,
+                                    (rng.next_f32() - 0.5f) * jitter * spacing.z};
+                            ry = (rng.next_f32() - 0.5f) * 35.0f;
+                        }
+                        si.pos = origin + Vec3(ox + ix * spacing.x, iy * spacing.y, oz + iz * spacing.z) + jvec;
+                        si.rot_deg = grot + Vec3(0, ry, 0);
+                        si.scale = gscale;
+                        sc.instances.push_back(std::move(si));
+                    }
+                }
+            }
+        } else {
+            SceneInstance si;
+            si.name = bname;
+            si.master_obj_idx = mid;
+            si.pos = scene_io_detail::read_vec3(jn.get("pos").is_arr() ? jn.get("pos") : jn.get("position"), {0, 0, 0});
+            si.rot_deg = scene_io_detail::read_vec3(jn.get("rot").is_arr() ? jn.get("rot") : jn.get("rotation"), {0, 0, 0});
+            si.scale = scene_io_detail::read_vec3(jn.get("scale"), {1, 1, 1});
+            si.visible = vis;
+            sc.instances.push_back(std::move(si));
+        }
     }
 
     const JsonValue& em_arr = root.has("particle_emitters") ? root.get("particle_emitters") : root.get("emitters");

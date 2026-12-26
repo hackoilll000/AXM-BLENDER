@@ -1,16 +1,16 @@
-# AXM-BLENDER v4.0 LLM & Agent Reference (`llms.txt`)
+# AXM-BLENDER v6.0 LLM & Agent Reference (`llms.txt`)
 
-AXM-BLENDER v4.0 combines a zero-GPU C++20 native CAD + deterministic physics/VFX + TLAS/BLAS cinema path-tracing engine (`./axm-blender-cli`, 787 KiB, < 4 ms cold start), a 12-tool MCP server (`mcp/axm_mcp.ts`), AXM-LANG v4.1 modules (`axm-blender/`), and a React + Three.js sculpting & studio workbench (`src/`).
+AXM-BLENDER v6.0 combines a zero-GPU C++20 native CAD + SDF/text/SVG + skeletal/fluid/physics/VFX + Hybrid/Raster/TLAS+BLAS cinema rendering engine (`./axm-blender-cli`, 1.04 MiB, 4.6 ms cold start), a 13-tool MCP server (`mcp/axm_mcp.ts`), AXM-LANG modules (`axm-blender/`), and a React + Three.js sculpting & studio workbench (`src/`).
 
 ## Native Engine Headers (`native/`)
-- `native/math3d.hpp`: Vec2, Vec3, Vec4, Vec3d, Quat (Euler/SLERP/axis-angle/vector rotation), Mat4 (row-major TRS, inverse, normal matrix), Ray, AABB.
-- `native/mesh.hpp`: Mesh (with `uvs`, `compute_auto_uv`), Material (PBR metallic/roughness/IOR/transmission/clearcoat/emission, SSS `subsurface`/`subsurface_color`, texture maps `albedo_map`/`normal_map`/`roughness_map`), half-edge manifold & watertightness validator (`check_topology`).
-- `native/geometry.hpp`: Watertight primitives (`make_box`, `make_cylinder`, `make_sphere`, `make_cone`, `make_torus`), `apply_bevel`, `apply_shell`, `apply_array_linear/radial`, exact triangle-triangle BSP CSG (`csg_union`, `csg_subtract`, `csg_intersect`).
-- `native/cad_ops.hpp`: `make_extrude`, `make_revolve`, `make_sweep`, `apply_subdivide`, `apply_hollow`, `apply_chamfer`, `apply_mirror`, `clip_mesh_by_plane`, and watertight Voronoi `fracture_mesh` / `apply_fracture`.
-- `native/importers.hpp`: Zero-dependency `.obj`, binary/ASCII `.stl`, and `.glb` (glTF 2.0) mesh importers (`import_model_file`).
-- `native/textures.hpp` & `native/stb_image.h`: Real PNG/JPG/BMP/TGA/HDR texture + equirectangular HDRI loader (`TextureCache`) with bilinear UV sampling and tangent-free bump normal perturbation.
-- `native/dsl.hpp`: Forma-style Pipe DSL (`|>`) supporting primitives, CAD ops, `import("path")`, `fracture(...)`, `subsurface(...)`, `auto_uv(...)`, booleans, transforms, and PBR materials.
-- `native/physics.hpp`: Deterministic rigid-body dynamics (`mass=0` static vs dynamic sphere/OBB/floor impulse solver), `shatter_on_impact` shard activation, PBD cloth spring-grid solver (`simulate_cloth_pbd`), and particle VFX emitter (`simulate_scene_physics_and_vfx`).
-- `native/anim.hpp`: Keyframe evaluator (`linear`, `ease_in_out`, `cubic_bezier`, `spring`) plus analytical 2-bone IK solver (`solve_two_bone_ik` with pole vector).
-- `native/scene.hpp`, `native/pathtracer.hpp`, `native/scene_renderer.hpp`: TLAS+BLAS path tracer with thin-lens DoF, lock-free OpenMP motion-blur shutter slicing (`SceneSlice`), ray-marched Henyey-Greenstein volumetric god-rays, SSS shading, A-Trous wavelet denoiser, and direct `ffmpeg` (`libx264 -crf 17` + optional `-c:a aac`) MP4 muxing.
-- `native/exporters.hpp`: Binary glTF 2.0 (`.glb`), binary `.stl`, `.obj` + `.mtl`, and KINETA v1.0 `.kineta.json`.
+- `native/math3d.hpp`: Vec2, Vec3, Vec4, Vec3d, Quat, Mat4, Ray, AABB, Frustum (6-plane sphere/AABB culling).
+- `native/mesh.hpp`: Mesh (`uvs`, `smooth_normals`, `skin_joints`, `skin_weights`, `compute_auto_uv`), Material, half-edge manifold & watertightness validator (`check_topology`).
+- `native/geometry.hpp`, `native/cad_ops.hpp`, `native/text_svg.hpp`, `native/sdf.hpp`: Watertight primitives, `apply_bevel`, `apply_shell`, BSP CSG, `make_extrude`, `make_revolve`, `make_sweep`, `apply_subdivide`, `apply_hollow`, `apply_chamfer`, `apply_mirror`, Voronoi `fracture_mesh`, 3D beveled glyph text (`make_text_3d`), 2D SVG extrusion (`extrude_svg`), Marching Tetrahedra SDF smooth booleans (`sdf_smooth_union`, `sdf_smooth_sub`), and 3D noise displacement (`apply_displace_noise`).
+- `native/lod.hpp`: 3-level auto-LOD spatial clustering decimator (`decimate_mesh_cluster`).
+- `native/importers.hpp`, `native/textures.hpp`, `native/stb_image.h`: `.obj`, `.stl`, `.glb` importers and PNG/JPG/BMP/TGA/HDR texture + HDRI loader.
+- `native/dsl.hpp`: Forma-style Pipe DSL (`|>`) supporting all primitives, CAD, text/SVG, SDF smooth ops, displace, fracture, subsurface, auto_uv, import, and PBR materials.
+- `native/physics.hpp`: Rigid-body dynamics, Voronoi shatter, PBD cloth, 3D Eulerian voxel fire/smoke fluid grid (`FluidEmitterConfig`), and particle VFX.
+- `native/anim.hpp`: Keyframe evaluator, analytical 2-bone IK solver (`solve_two_bone_ik`), and Linear Blend Skinning (`SkeletonConfig`, `evaluate_skeleton_poses`, `apply_linear_blend_skinning`).
+- `native/compositor.hpp` & `native/gpu_backend.hpp`: ACES Filmic tone mapping, half-res Gaussian Bloom, FXAA, 2.39:1 cinema bars, 2× Contrast-Adaptive Upscaler (`upscale_hdr_2x`), and runtime Vulkan probe with OpenMP SIMD fallback.
+- `native/axm_script.hpp`: AXM-LANG script runner (`--axm-script`) dispatching to `axmc` when installed or built-in procedural AXM evaluator.
+- `native/scene.hpp`, `native/pathtracer.hpp`, `native/scene_renderer.hpp`, `native/exporters.hpp`: TLAS+BLAS path tracer, Hybrid/Raster G-Buffer renderer (`--engine hybrid|raster|pathtrace`), 10k+ `SceneInstance` rendering, temporal reprojection (`TemporalHistory`), trilinear volumetric fire/god-rays, A-Trous denoiser, `ffmpeg` 1080p60 MP4 export, and unified multi-object `.glb`/`.stl`/`.obj`/`.kineta.json` exporters.

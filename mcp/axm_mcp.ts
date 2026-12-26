@@ -1,8 +1,8 @@
 /**
- * AXM-BLENDER v4.0 Model Context Protocol (MCP) Server (`mcp/axm_mcp.ts`)
+ * AXM-BLENDER v6.0 Model Context Protocol (MCP) Server (`mcp/axm_mcp.ts`)
  * Zero-fake-code server: every tool invokes the compiled native binary
  * (`./axm-blender-cli`) via child_process.execFile (shell: false) and returns
- * real computed geometry, physics simulation events, topology reports, and verified files.
+ * real computed geometry, physics/fluid/skeletal simulation events, topology reports, and verified files.
  */
 
 import express from 'express';
@@ -15,17 +15,20 @@ const execFileAsync = promisify(execFile);
 
 const ALLOWED_PRIMITIVES = new Set(['box', 'cube', 'cylinder', 'sphere', 'cone', 'torus']);
 const ALLOWED_FORMATS = new Set(['glb', 'stl', 'obj', 'kineta']);
-const ALLOWED_PRESETS = new Set(['youtube', 'shorts', 'square', 'hd']);
+const ALLOWED_PRESETS = new Set(['youtube', 'shorts', 'square', 'hd', 'movie']);
+const ALLOWED_ENGINES = new Set(['hybrid', 'raster', 'pathtrace']);
 const ALLOWED_OUTPUT_EXTS = new Set(['.png', '.glb', '.stl', '.obj', '.mtl', '.json', '.mp4']);
 const ALLOWED_IMPORT_EXTS = new Set(['.obj', '.stl', '.glb']);
 const ALLOWED_AUDIO_EXTS = new Set(['.wav', '.mp3', '.aac', '.m4a', '.ogg']);
 const ALLOWED_TEXTURE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.bmp', '.tga', '.hdr']);
+const ALLOWED_SCRIPT_EXTS = new Set(['.axm']);
 
 const WORKSPACE_ROOT = process.cwd();
 const BINARY_PATH = path.resolve(WORKSPACE_ROOT, 'axm-blender-cli');
 const OUTPUTS_DIR = path.resolve(WORKSPACE_ROOT, 'outputs');
 const SCENES_DIR = path.resolve(WORKSPACE_ROOT, 'scenes');
 const ASSETS_DIR = path.resolve(WORKSPACE_ROOT, 'assets');
+const AXM_DIR = path.resolve(WORKSPACE_ROOT, 'axm-blender');
 
 function ensureOutputsDir() {
   if (!fs.existsSync(OUTPUTS_DIR)) {
@@ -60,9 +63,10 @@ function safeWorkspaceInputPath(rawPath: unknown, allowedExts: Set<string>, labe
   const inAllowedDir =
     resolved.startsWith(OUTPUTS_DIR + path.sep) ||
     resolved.startsWith(SCENES_DIR + path.sep) ||
-    resolved.startsWith(ASSETS_DIR + path.sep);
+    resolved.startsWith(ASSETS_DIR + path.sep) ||
+    resolved.startsWith(AXM_DIR + path.sep);
   if (!inAllowedDir) {
-    throw new Error(`Path "${trimmed}" must stay inside outputs/, scenes/, or assets/`);
+    throw new Error(`Path "${trimmed}" must stay inside outputs/, scenes/, assets/, or axm-blender/`);
   }
   const ext = path.extname(resolved).toLowerCase();
   if (!allowedExts.has(ext)) {
@@ -169,24 +173,50 @@ async function runCli(cliArgs: string[], timeoutMs = 180_000): Promise<Record<st
   return parsed;
 }
 
+function appendRenderOptionFlags(cliArgs: string[], args: Record<string, unknown>, allowPreset = true) {
+  if (typeof args.engine === 'string' && args.engine.trim().length > 0) {
+    const eng = args.engine.trim().toLowerCase();
+    if (!ALLOWED_ENGINES.has(eng)) {
+      throw new Error(`Unsupported engine "${eng}". Allowed: hybrid, raster, pathtrace`);
+    }
+    cliArgs.push('--engine', eng);
+  }
+  if (allowPreset && typeof args.preset === 'string' && args.preset.trim().length > 0) {
+    const preset = args.preset.trim().toLowerCase();
+    if (!ALLOWED_PRESETS.has(preset)) {
+      throw new Error(`Unsupported preset "${preset}". Allowed: youtube, shorts, square, hd, movie`);
+    }
+    cliArgs.push('--preset', preset);
+  }
+  if (args.upscale === true) cliArgs.push('--upscale');
+  if (args.cinema_bars === true) cliArgs.push('--cinema-bars');
+  if (typeof args.bloom === 'number' && Number.isFinite(args.bloom)) {
+    cliArgs.push('--bloom', String(clampFloat(args.bloom, 0.25, 0, 2.0)));
+  } else if (args.bloom === false) {
+    cliArgs.push('--bloom', '0');
+  }
+  if (args.fxaa === false) cliArgs.push('--no-fxaa');
+}
+
 export const MCP_TOOLS = [
   { name: 'axm_build_model', description: 'Build a watertight procedural primitive via axm-blender-cli and return real bounds and topology.' },
-  { name: 'axm_pipe_model', description: 'Evaluate a Forma-style declarative Pipe DSL expression with bevel, shell, extrude, revolve, sweep, subdivide, mirror, fracture, subsurface, auto_uv, import, and booleans.' },
+  { name: 'axm_pipe_model', description: 'Evaluate a Forma-style declarative Pipe DSL expression with bevel, shell, extrude, revolve, sweep, subdivide, text, extrude_svg, sdf_smooth_union, sdf_smooth_sub, displace_noise, mirror, fracture, subsurface, auto_uv, import, and booleans.' },
   { name: 'axm_check_topology', description: 'Run real half-edge / edge-hash manifold, watertight, winding, and Euler characteristic validation.' },
   { name: 'axm_render_preview', description: 'Render a real 2x2 CPU path-traced studio preview PNG (Front, Side, Top, Isometric).' },
-  { name: 'axm_render_thumbnail', description: 'Render a real 2D+3D hybrid thumbnail PNG for youtube, shorts, square, or hd presets.' },
-  { name: 'axm_export_model', description: 'Export real verified binary GLB (glTF 2.0), binary STL, Wavefront OBJ+MTL, or KINETA v1.0 JSON.' },
-  { name: 'axm_render_video', description: 'Render a real orbiting H.264 yuv420p MP4 video via native path tracer and ffmpeg.' },
-  { name: 'axm_render_scene', description: 'Load a multi-object .axmscene JSON graph with DoF, volumetric god-rays, SSS, image textures, physics, and TLAS/BLAS path tracing to render a denoised PNG and multi-material GLB.' },
-  { name: 'axm_render_animated_scene', description: 'Evaluate a hierarchical keyframe/IK-animated multi-object scene, run collision checks, export animated GLB, and render an H.264 MP4 video.' },
-  { name: 'axm_simulate_physics', description: 'Run deterministic headless rigid-body dynamics, Voronoi shatter, PBD cloth simulation, and particle VFX; bake animation tracks and return exact impact timestamps.' },
+  { name: 'axm_render_thumbnail', description: 'Render a real 2D+3D hybrid thumbnail PNG for youtube, shorts, square, hd, or movie presets.' },
+  { name: 'axm_export_model', description: 'Export real verified binary GLB (glTF 2.0), binary STL, Wavefront OBJ+MTL, or KINETA v1.0 JSON for a DSL mesh or full scene.' },
+  { name: 'axm_render_video', description: 'Render a real orbiting H.264 yuv420p MP4 video via native engine (hybrid/raster/pathtrace) and ffmpeg.' },
+  { name: 'axm_render_scene', description: 'Load a multi-object .axmscene JSON graph with instancing, skeletal LBS, fluid fire/smoke, DoF, volumetric god-rays, and hybrid/raster/pathtrace rendering.' },
+  { name: 'axm_render_animated_scene', description: 'Evaluate a hierarchical keyframe/IK/skeletal-animated multi-object scene, run collision checks, export GLB/STL/OBJ/KINETA, and render an H.264 MP4 video.' },
+  { name: 'axm_simulate_physics', description: 'Run deterministic headless rigid-body dynamics, Voronoi shatter, PBD cloth simulation, 3D voxel fluid fire/smoke, and particle VFX; bake animation tracks and return exact impact timestamps.' },
   { name: 'axm_import_model', description: 'Import real .obj, binary/ASCII .stl, or .glb meshes into the native engine, optionally pipe through CSG/CAD ops, validate watertight topology, and export.' },
-  { name: 'axm_render_cinema_video', description: 'Render a full cinema-grade H.264 CRF-17 MP4 with physics, Voronoi shatter, PBD cloth, particles, 2-bone IK, DoF, motion blur, volumetric god-rays, and optional AAC audio track.' },
+  { name: 'axm_render_cinema_video', description: 'Render a full cinema-grade H.264 MP4 (up to 1080p60 movie preset, 2x CAS upscale, bloom, 2.39:1 cinema bars) with physics, Voronoi shatter, PBD cloth, fluid, particles, 2-bone IK, DoF, and optional audio track.' },
+  { name: 'axm_run_script', description: 'Execute an AXM-LANG (.axm) procedural 3D script via axm-blender-cli (--axm-script) to generate geometry or scenes, verify topology, render PNG, or export verified 3D files.' },
 ];
 
 export function registerAxmMcpServer(app: express.Express) {
   app.get('/api/mcp/tools', (_req, res) => {
-    res.json({ success: true, version: '4.0', engine: 'axm-blender-cli', tools: MCP_TOOLS });
+    res.json({ success: true, version: '6.0', engine: 'axm-blender-cli', tools: MCP_TOOLS });
   });
 
   app.get('/api/outputs/:filename', (req, res) => {
@@ -325,12 +355,12 @@ export function registerAxmMcpServer(app: express.Express) {
       if (tool === 'axm_render_thumbnail') {
         const presetRaw = typeof args.preset === 'string' ? args.preset.trim().toLowerCase() : 'youtube';
         if (!ALLOWED_PRESETS.has(presetRaw)) {
-          return res.status(400).json({ error: `Unsupported preset "${presetRaw}". Allowed: youtube, shorts, square, hd` });
+          return res.status(400).json({ error: `Unsupported preset "${presetRaw}". Allowed: youtube, shorts, square, hd, movie` });
         }
         const outPath = safeOutputPath(args.output, `thumbnail_${presetRaw}.png`, '.png');
         const title = sanitizeText(args.title, 'AXM-BLENDER 3D', 48);
         const subtitle = sanitizeText(args.subtitle, 'ZERO-GPU STUDIO ENGINE', 64);
-        const badge = sanitizeText(args.badge, 'NATIVE', 16);
+        const badge = sanitizeText(args.badge, 'V6.0', 16);
         const samples = clampInt(args.samples, 6, 1, 24);
         const cliArgs = [
           ...buildSourceArgs(args),
@@ -343,6 +373,7 @@ export function registerAxmMcpServer(app: express.Express) {
           '--badge', badge,
           '--samples', String(samples),
         ];
+        appendRenderOptionFlags(cliArgs, args, false);
         const result = await runCli(cliArgs);
         return res.json({
           ...result,
@@ -358,21 +389,43 @@ export function registerAxmMcpServer(app: express.Express) {
         const ext = format === 'kineta' ? '.kineta.json' : `.${format}`;
         const outPath = safeOutputPath(args.output, `output_model${ext}`, ext);
         const flag = `--export-${format}`;
-        const cliArgs = [...buildSourceArgs(args), '--ground', '--topology', flag, outPath];
-        const result = await runCli(cliArgs);
-        return res.json({
-          ...result,
-          format: format.toUpperCase(),
-          download_url: `/api/outputs/${path.basename(outPath)}`,
-        });
+
+        let sourceArgs: string[];
+        let cleanupSceneFile = '';
+        if (typeof args.scene_file === 'string' && args.scene_file.trim().length > 0) {
+          sourceArgs = ['--scene', safeWorkspaceInputPath(args.scene_file, new Set(['.axmscene', '.json']), 'scene_file')];
+        } else if (args.scene && typeof args.scene === 'object' && !Array.isArray(args.scene)) {
+          const clone = JSON.parse(JSON.stringify(args.scene)) as Record<string, unknown>;
+          sanitizeSceneExternalRefs(clone);
+          cleanupSceneFile = safeOutputPath(`export_tmp_${Date.now()}.axmscene`, 'export_tmp.axmscene', '.axmscene');
+          fs.writeFileSync(cleanupSceneFile, JSON.stringify(clone), 'utf-8');
+          sourceArgs = ['--scene', cleanupSceneFile];
+        } else {
+          sourceArgs = [...buildSourceArgs(args), '--ground', '--topology'];
+        }
+
+        try {
+          const cliArgs = [...sourceArgs, flag, outPath];
+          const result = await runCli(cliArgs);
+          return res.json({
+            ...result,
+            format: format.toUpperCase(),
+            download_url: `/api/outputs/${path.basename(outPath)}`,
+          });
+        } finally {
+          if (cleanupSceneFile && fs.existsSync(cleanupSceneFile)) {
+            try { fs.unlinkSync(cleanupSceneFile); } catch { /* ignore */ }
+          }
+        }
       }
 
       if (tool === 'axm_render_video') {
         const outPath = safeOutputPath(args.output, 'anim_verify.mp4', '.mp4');
-        const width = clampInt(args.width, 320, 128, 1280);
-        const height = clampInt(args.height, 180, 96, 720);
+        const isMovie = typeof args.preset === 'string' && args.preset.trim().toLowerCase() === 'movie';
+        const width = clampInt(args.width, isMovie ? 1920 : 320, 128, 1920);
+        const height = clampInt(args.height, isMovie ? 1080 : 180, 96, 1080);
         const frames = clampInt(args.frames, 24, 6, 240);
-        const fps = clampInt(args.fps, 24, 10, 60);
+        const fps = clampInt(args.fps, isMovie ? 60 : 24, 10, 60);
         const samples = clampInt(args.samples, 2, 1, 16);
         const cliArgs = [
           ...buildSourceArgs(args),
@@ -385,7 +438,8 @@ export function registerAxmMcpServer(app: express.Express) {
           '--fps', String(fps),
           '--samples', String(samples),
         ];
-        const result = await runCli(cliArgs, 180_000);
+        appendRenderOptionFlags(cliArgs, args);
+        const result = await runCli(cliArgs, 240_000);
         return res.json({
           ...result,
           video_url: `/api/outputs/${path.basename(outPath)}`,
@@ -446,6 +500,22 @@ export function registerAxmMcpServer(app: express.Express) {
             glbOut = safeOutputPath(args.glb_output, `${path.basename(sceneFile, path.extname(sceneFile))}.glb`, '.glb');
             cliArgs.push('--export-glb', glbOut);
           }
+          let stlOut: string | null = null;
+          if (typeof args.stl_output === 'string' && args.stl_output.trim().length > 0) {
+            stlOut = safeOutputPath(args.stl_output, `${path.basename(sceneFile, path.extname(sceneFile))}.stl`, '.stl');
+            cliArgs.push('--export-stl', stlOut);
+          }
+          let objOut: string | null = null;
+          if (typeof args.obj_output === 'string' && args.obj_output.trim().length > 0) {
+            objOut = safeOutputPath(args.obj_output, `${path.basename(sceneFile, path.extname(sceneFile))}.obj`, '.obj');
+            cliArgs.push('--export-obj', objOut);
+          }
+          let kinetaOut: string | null = null;
+          if (typeof args.kineta_output === 'string' && args.kineta_output.trim().length > 0) {
+            kinetaOut = safeOutputPath(args.kineta_output, `${path.basename(sceneFile, path.extname(sceneFile))}.kineta.json`, '.kineta.json');
+            cliArgs.push('--export-kineta', kinetaOut);
+          }
+          appendRenderOptionFlags(cliArgs, args);
 
           if (tool === 'axm_simulate_physics') {
             const fps = clampInt(args.fps, 30, 10, 60);
@@ -457,11 +527,15 @@ export function registerAxmMcpServer(app: express.Express) {
               ...result,
               events_url: `/api/outputs/${path.basename(eventsOut)}`,
               ...(glbOut ? { glb_url: `/api/outputs/${path.basename(glbOut)}` } : {}),
+              ...(stlOut ? { stl_url: `/api/outputs/${path.basename(stlOut)}` } : {}),
+              ...(objOut ? { obj_url: `/api/outputs/${path.basename(objOut)}` } : {}),
+              ...(kinetaOut ? { kineta_url: `/api/outputs/${path.basename(kinetaOut)}` } : {}),
             });
           } else if (tool === 'axm_render_scene') {
             const outPng = safeOutputPath(args.output, 'scene_render.png', '.png');
-            const width = clampInt(args.width, 1280, 128, 1920);
-            const height = clampInt(args.height, 720, 96, 1080);
+            const isMovie = typeof args.preset === 'string' && args.preset.trim().toLowerCase() === 'movie';
+            const width = clampInt(args.width, isMovie ? 1920 : 1280, 128, 1920);
+            const height = clampInt(args.height, isMovie ? 1080 : 720, 96, 1080);
             const samples = clampInt(args.samples, 16, 1, 64);
             const bounces = clampInt(args.bounces, 4, 1, 8);
             cliArgs.push('--render', outPng, '--width', String(width), '--height', String(height),
@@ -471,15 +545,19 @@ export function registerAxmMcpServer(app: express.Express) {
               ...result,
               render_url: `/api/outputs/${path.basename(outPng)}`,
               ...(glbOut ? { glb_url: `/api/outputs/${path.basename(glbOut)}` } : {}),
+              ...(stlOut ? { stl_url: `/api/outputs/${path.basename(stlOut)}` } : {}),
+              ...(objOut ? { obj_url: `/api/outputs/${path.basename(objOut)}` } : {}),
+              ...(kinetaOut ? { kineta_url: `/api/outputs/${path.basename(kinetaOut)}` } : {}),
             });
           } else {
             // axm_render_animated_scene or axm_render_cinema_video
-            const outMp4 = safeOutputPath(args.output, tool === 'axm_render_cinema_video' ? 'cinema_v4.mp4' : 'scene_anim.mp4', '.mp4');
+            const outMp4 = safeOutputPath(args.output, tool === 'axm_render_cinema_video' ? 'cinema_v6.mp4' : 'scene_anim.mp4', '.mp4');
             const eventsOut = safeOutputPath(args.events_output, 'cinema_events.json', '.json');
-            const width = clampInt(args.width, 640, 128, 1920);
-            const height = clampInt(args.height, 360, 96, 1080);
+            const isMovie = typeof args.preset === 'string' && args.preset.trim().toLowerCase() === 'movie';
+            const width = clampInt(args.width, isMovie ? 1920 : 640, 128, 1920);
+            const height = clampInt(args.height, isMovie ? 1080 : 360, 96, 1080);
             const frames = clampInt(args.frames, tool === 'axm_render_cinema_video' ? 60 : 48, 6, 240);
-            const fps = clampInt(args.fps, tool === 'axm_render_cinema_video' ? 30 : 24, 10, 60);
+            const fps = clampInt(args.fps, isMovie ? 60 : (tool === 'axm_render_cinema_video' ? 30 : 24), 10, 60);
             const samples = clampInt(args.samples, 4, 1, 32);
             const bounces = clampInt(args.bounces, 4, 1, 8);
             cliArgs.push(
@@ -502,6 +580,9 @@ export function registerAxmMcpServer(app: express.Express) {
               video_url: `/api/outputs/${path.basename(outMp4)}`,
               events_url: `/api/outputs/${path.basename(eventsOut)}`,
               ...(glbOut ? { glb_url: `/api/outputs/${path.basename(glbOut)}` } : {}),
+              ...(stlOut ? { stl_url: `/api/outputs/${path.basename(stlOut)}` } : {}),
+              ...(objOut ? { obj_url: `/api/outputs/${path.basename(objOut)}` } : {}),
+              ...(kinetaOut ? { kineta_url: `/api/outputs/${path.basename(kinetaOut)}` } : {}),
             });
           }
         } finally {
@@ -511,6 +592,46 @@ export function registerAxmMcpServer(app: express.Express) {
         }
       }
 
+      if (tool === 'axm_run_script') {
+        const scriptPath = safeWorkspaceInputPath(args.script_path ?? args.path, ALLOWED_SCRIPT_EXTS, 'script_path');
+        const cliArgs: string[] = ['--axm-script', scriptPath, '--topology'];
+        appendRenderOptionFlags(cliArgs, args);
+
+        let exportUrl: string | undefined;
+        let exportFmt: string | undefined;
+        if (typeof args.export_format === 'string' && args.export_format.trim().length > 0) {
+          const fmt = args.export_format.trim().toLowerCase();
+          if (!ALLOWED_FORMATS.has(fmt)) {
+            throw new Error(`Unsupported export_format "${fmt}". Allowed: glb, stl, obj, kineta`);
+          }
+          const ext = fmt === 'kineta' ? '.kineta.json' : `.${fmt}`;
+          const outPath = safeOutputPath(args.export_output ?? args.output, `script_export${ext}`, ext);
+          cliArgs.push(`--export-${fmt}`, outPath);
+          exportFmt = fmt.toUpperCase();
+          exportUrl = `/api/outputs/${path.basename(outPath)}`;
+        }
+
+        let renderUrl: string | undefined;
+        if (typeof args.render_output === 'string' && args.render_output.trim().length > 0) {
+          const outPng = safeOutputPath(args.render_output, 'script_render.png', '.png');
+          const width = clampInt(args.width, 960, 128, 1920);
+          const height = clampInt(args.height, 540, 96, 1080);
+          const samples = clampInt(args.samples, 8, 1, 64);
+          const bounces = clampInt(args.bounces, 4, 1, 8);
+          cliArgs.push('--render', outPng, '--width', String(width), '--height', String(height),
+            '--samples', String(samples), '--bounces', String(bounces));
+          renderUrl = `/api/outputs/${path.basename(outPng)}`;
+        }
+
+        const result = await runCli(cliArgs, 240_000);
+        return res.json({
+          ...result,
+          script_path: scriptPath,
+          ...(exportUrl ? { format: exportFmt, download_url: exportUrl } : {}),
+          ...(renderUrl ? { render_url: renderUrl } : {}),
+        });
+      }
+
       return res.status(400).json({ error: `Unknown MCP tool: ${tool}` });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'MCP execution error';
@@ -518,5 +639,5 @@ export function registerAxmMcpServer(app: express.Express) {
     }
   });
 
-  console.log('[AXM MCP Server] Registered 12 real v4.0 native tools backed by ./axm-blender-cli.');
+  console.log('[AXM MCP Server] Registered 13 real v6.0 native tools backed by ./axm-blender-cli.');
 }

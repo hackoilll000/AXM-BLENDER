@@ -3,6 +3,8 @@
 
 #include "cad_ops.hpp"
 #include "importers.hpp"
+#include "text_svg.hpp"
+#include "sdf.hpp"
 #include <string>
 #include <vector>
 #include <cctype>
@@ -232,6 +234,22 @@ private:
             expect(TokType::RPAREN, "expected ')' after sweep");
             return make_sweep(radius, pts, segs);
         }
+        if (name == "text") {
+            std::string txt = parse_string();
+            float depth = 2.5f, bevel = 0.25f;
+            if (peek().type == TokType::COMMA) { advance(); depth = parse_num(); }
+            if (peek().type == TokType::COMMA) { advance(); bevel = parse_num(); }
+            expect(TokType::RPAREN, "expected ')' after text");
+            return make_text_3d(txt, depth, bevel);
+        }
+        if (name == "extrude_svg") {
+            std::string p = parse_string();
+            float depth = 4.0f, bevel = 0.0f;
+            if (peek().type == TokType::COMMA) { advance(); depth = parse_num(); }
+            if (peek().type == TokType::COMMA) { advance(); bevel = parse_num(); }
+            expect(TokType::RPAREN, "expected ')' after extrude_svg");
+            return make_extrude_svg(p, depth, bevel);
+        }
 
         std::vector<float> nums;
         while (peek().type != TokType::RPAREN && peek().type != TokType::END) {
@@ -445,6 +463,33 @@ private:
             expect(TokType::RPAREN, "expected ')' after auto_uv");
             m.compute_auto_uv(mode);
             return m;
+        }
+        if (op == "sdf_smooth_union") {
+            Mesh other = parse_pipeline();
+            float k = 2.5f;
+            int res = 44;
+            if (peek().type == TokType::COMMA) { advance(); k = parse_num(); }
+            if (peek().type == TokType::COMMA) { advance(); res = static_cast<int>(parse_num()); }
+            expect(TokType::RPAREN, "expected ')' after sdf_smooth_union");
+            return sdf_smooth_union(m, other, k, res);
+        }
+        if (op == "sdf_smooth_sub") {
+            Mesh other = parse_pipeline();
+            float k = 2.5f;
+            int res = 44;
+            if (peek().type == TokType::COMMA) { advance(); k = parse_num(); }
+            if (peek().type == TokType::COMMA) { advance(); res = static_cast<int>(parse_num()); }
+            expect(TokType::RPAREN, "expected ')' after sdf_smooth_sub");
+            return sdf_smooth_sub(m, other, k, res);
+        }
+        if (op == "displace_noise") {
+            float sc_n = 0.2f, amp = 2.0f;
+            int oct = 4;
+            if (peek().type == TokType::NUMBER) sc_n = parse_num();
+            if (peek().type == TokType::COMMA) { advance(); amp = parse_num(); }
+            if (peek().type == TokType::COMMA) { advance(); oct = static_cast<int>(parse_num()); }
+            expect(TokType::RPAREN, "expected ')' after displace_noise");
+            return apply_displace_noise(m, sc_n, amp, oct);
         }
         throw std::runtime_error("Unknown pipe operation: " + op);
     }

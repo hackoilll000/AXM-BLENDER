@@ -90,6 +90,125 @@ struct PhysicsWorldSettings {
     int substeps = 8;
 };
 
+// Lightweight 3D Voxel Smoke/Fire Grid (buoyancy + advection + turbulence)
+struct FluidEmitterConfig {
+    bool enabled = false;
+    std::string name = "SmokeFire";
+    Vec3 bounds_min{-14.0f, 0.0f, -14.0f};
+    Vec3 bounds_max{14.0f, 34.0f, 14.0f};
+    Vec3 source_pos{0.0f, 2.5f, 0.0f};
+    float source_radius = 4.2f;
+    float buoyancy = 16.0f;
+    float dissipation = 0.85f;
+    float temp_decay = 1.45f;
+    float turbulence = 4.5f;
+    Vec3 smoke_color{0.22f, 0.24f, 0.28f};
+    Vec3 fire_color{1.0f, 0.42f, 0.08f};
+    float fire_intensity = 4.5f;
+    float density_scale = 0.22f;
+    int nx = 20, ny = 28, nz = 20;
+};
+
+struct FluidFrame {
+    std::vector<uint8_t> density; // [0..255] quantized smoke density
+    std::vector<uint8_t> temp;    // [0..255] quantized heat / fire emission
+};
+
+inline std::vector<FluidFrame> simulate_fluid_grid(const FluidEmitterConfig& cfg, int frames, float duration_sec) {
+    int nx = std::clamp(cfg.nx, 10, 36);
+    int ny = std::clamp(cfg.ny, 12, 48);
+    int nz = std::clamp(cfg.nz, 10, 36);
+    size_t N = static_cast<size_t>(nx) * ny * nz;
+    std::vector<FluidFrame> out(std::max(1, frames));
+    if (!cfg.enabled) return out;
+
+    Vec3 ext = cfg.bounds_max - cfg.bounds_min;
+    Vec3 voxel{ext.x / nx, ext.y / ny, ext.z / nz};
+    float frame_dt = (frames <= 1) ? 0.04f : (duration_sec / static_cast<float>(frames - 1));
+    float dt = std::min(0.06f, std::max(0.01f, frame_dt));
+
+    std::vector<float> dens(N, 0.0f), temp(N, 0.0f);
+    std::vector<float> next_dens(N, 0.0f), next_temp(N, 0.0f);
+    auto idx = [&](int x, int y, int z) -> size_t {
+        x = std::clamp(x, 0, nx - 1);
+        y = std::clamp(y, 0, ny - 1);
+        z = std::clamp(z, 0, nz - 1);
+        return (static_cast<size_t>(z) * ny + y) * nx + x;
+    };
+    auto trilerp = [&](const std::vector<float>& f, float gx, float gy, float gz) -> float {
+        gx = std::clamp(gx, 0.0f, static_cast<float>(nx - 1));
+        gy = std::clamp(gy, 0.0f, static_cast<float>(ny - 1));
+        gz = std::clamp(gz, 0.0f, static_cast<float>(nz - 1));
+        int x0 = static_cast<int>(gx), y0 = static_cast<int>(gy), z0 = static_cast<int>(gz);
+        int x1 = std::min(nx - 1, x0 + 1), y1 = std::min(ny - 1, y0 + 1), z1 = std::min(nz - 1, z0 + 1);
+        float tx = gx - x0, ty = gy - y0, tz = gz - z0;
+        auto l = [](float a, float b, float t) { return a + (b - a) * t; };
+        float c00 = l(f[idx(x0,y0,z0)], f[idx(x1,y0,z0)], tx);
+        float c10 = l(f[idx(x0,y1,z0)], f[idx(x1,y1,z0)], tx);
+        float c01 = l(f[idx(x0,y0,z1)], f[idx(x1,y0,z1)], tx);
+        float c11 = l(f[idx(x0,y1,z1)], f[idx(x1,y1,z1)], tx);
+        return l(l(c00, c10, ty), l(c01, c11, ty), tz);
+    };
+
+    for (int f = 0; f < frames; ++f) {
+        float t = f * dt;
+        // Inject fuel/smoke at burner source_pos
+        for (int z = 0; z < nz; ++z) {
+            for (int y = 0; y < ny; ++y) {
+                for (int x = 0; x < nx; ++x) {
+                    Vec3 wp{
+                        cfg.bounds_min.x + (x + 0.5f) * voxel.x,
+                        cfg.bounds_min.y + (y + 0.5f) * voxel.y,
+                        cfg.bounds_min.z + (z + 0.5f) * voxel.z
+                    };
+                    float d = length(wp - cfg.source_pos);
+                    if (d < cfg.source_radius) {
+                        float k = 1.0f - d / cfg.source_radius;
+                        float pulse = 0.85f + 0.15f * std::sin(t * 14.0f + wp.x * 0.7f);
+                        size_t id = idx(x, y, z);
+                        dens[id] = std::min(1.0f, dens[id] + k * 0.9f * pulse);
+                        temp[id] = std::min(1.0f, temp[id] + k * 1.15f * pulse);
+                    }
+                }
+            }
+        }
+
+        // Quantize snapshot for fast lock-free rendering
+        out[f].density.resize(N);
+        out[f].temp.resize(N);
+        for (size_t i = 0; i < N; ++i) {
+            out[f].density[i] = static_cast<uint8_t>(std::clamp(dens[i] * 255.0f, 0.0f, 255.0f));
+            out[f].temp[i]    = static_cast<uint8_t>(std::clamp(temp[i] * 255.0f, 0.0f, 255.0f));
+        }
+
+        // Semi-Lagrangian buoyant advection + curl swirl
+        float damp_d = std::max(0.0f, 1.0f - cfg.dissipation * dt * 0.35f);
+        float damp_t = std::max(0.0f, 1.0f - cfg.temp_decay * dt * 0.55f);
+        #pragma omp parallel for schedule(static)
+        for (int z = 0; z < nz; ++z) {
+            for (int y = 0; y < ny; ++y) {
+                for (int x = 0; x < nx; ++x) {
+                    size_t id = idx(x, y, z);
+                    float local_t = temp[id];
+                    float vy = cfg.buoyancy * (0.25f + local_t * 1.35f);
+                    float vx = std::sin(y * 0.45f + t * 5.2f + z * 0.35f) * cfg.turbulence;
+                    float vz = std::cos(y * 0.42f + t * 4.7f + x * 0.35f) * cfg.turbulence;
+
+                    float gx = static_cast<float>(x) - (vx * dt) / std::max(0.05f, voxel.x);
+                    float gy = static_cast<float>(y) - (vy * dt) / std::max(0.05f, voxel.y);
+                    float gz = static_cast<float>(z) - (vz * dt) / std::max(0.05f, voxel.z);
+
+                    next_dens[id] = trilerp(dens, gx, gy, gz) * damp_d;
+                    next_temp[id] = trilerp(temp, gx, gy, gz) * damp_t;
+                }
+            }
+        }
+        dens.swap(next_dens);
+        temp.swap(next_temp);
+    }
+    return out;
+}
+
 namespace phys_detail {
 
 inline void compute_rb_shape(const Mesh& m, const Vec3& scl, const std::string& collider_pref,
@@ -880,6 +999,12 @@ inline void simulate_scene_physics_and_vfx(SceneT& sc, int override_frames = 0) 
                 sc.particle_frames[f].insert(sc.particle_frames[f].end(), active.begin(), active.end());
             }
         }
+    }
+
+    // 4. Simulate Lightweight 3D Voxel Smoke/Fire Grid deterministically
+    sc.fluid_frames.clear();
+    if (sc.fluid.enabled) {
+        sc.fluid_frames = simulate_fluid_grid(sc.fluid, total_frames, duration);
     }
 
     sc.finalize_hierarchy_and_blas();

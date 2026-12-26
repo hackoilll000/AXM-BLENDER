@@ -10,7 +10,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "build:native": "g++ -O3 -march=native -fopenmp -pthread -std=c++20 -s native/main.cpp -o axm-blender-cli"
+    "build:native": "g++ -O3 -march=native -fopenmp -pthread -std=c++20 -s native/main.cpp -ldl -o axm-blender-cli"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

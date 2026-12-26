@@ -3,6 +3,8 @@
 
 #include "scene.hpp"
 #include "pathtracer.hpp"
+#include "compositor.hpp"
+#include "gpu_backend.hpp"
 #include <vector>
 #include <string>
 #include <cmath>
@@ -12,7 +14,32 @@
 
 namespace axm {
 
-// Lock-free per-shutter-slice snapshot for OpenMP-safe motion blur rendering
+struct RenderStats {
+    int visible_draw_items = 0;
+    int culled_draw_items = 0;
+    int lod0_used = 0;
+    int lod1_used = 0;
+    int lod2_used = 0;
+};
+
+struct TemporalHistory {
+    bool valid = false;
+    int width = 0;
+    int height = 0;
+    Camera prev_cam;
+    std::vector<Vec3> prev_hdr;
+    std::vector<float> prev_depth;
+
+    void reset() {
+        valid = false;
+        width = 0;
+        height = 0;
+        prev_hdr.clear();
+        prev_depth.clear();
+    }
+};
+
+// Lock-free per-shutter-slice snapshot for OpenMP-safe motion blur, instancing & fluid rendering
 struct SceneSlice {
     Camera cam;
     std::vector<Mat4> world_mats;
@@ -20,9 +47,11 @@ struct SceneSlice {
     std::vector<AABB> world_bounds;
     std::vector<uint8_t> cur_visible;
     std::vector<float> cur_emission;
+    std::vector<SceneInstance> instances;
     std::vector<TLASNode> tlas_nodes;
-    std::vector<int> tlas_order;
+    std::vector<TLASRef> tlas_order;
     std::vector<SimulatedParticle> particles;
+    FluidFrame cur_fluid;
 };
 
 inline Camera make_scene_camera(const Scene& sc, float t_sec, float aspect,
@@ -54,13 +83,25 @@ inline SceneSlice capture_scene_slice(const Scene& sc, const Camera& cam) {
         s.cur_visible[i] = o.cur_visible ? 1 : 0;
         s.cur_emission[i] = o.cur_emission_strength;
     }
+    s.instances = sc.instances;
     s.tlas_nodes = sc.tlas_nodes;
     s.tlas_order = sc.tlas_order;
     s.particles = sc.cur_particles;
+    s.cur_fluid = sc.cur_fluid;
     return s;
 }
 
-inline bool trace_slice_ray(const Scene& sc, const SceneSlice& sl, const Ray& wr, float tmax, SceneHit& best) {
+inline int pick_distance_lod(const SceneObject& obj, const AABB& wb, const Vec3& cam_origin) {
+    if (!obj.has_lods) return 0;
+    float diag = std::max(1.0f, length(wb.extent()));
+    float dist = length(wb.center() - cam_origin);
+    if (dist > diag * 9.5f) return 2;
+    if (dist > diag * 4.5f) return 1;
+    return 0;
+}
+
+inline bool trace_slice_ray(const Scene& sc, const SceneSlice& sl, const Ray& wr, float tmax,
+                            SceneHit& best, bool allow_lod = true) {
     best.hit = false;
     best.t = tmax;
     if (sl.tlas_nodes.empty()) return false;
@@ -75,10 +116,19 @@ inline bool trace_slice_ray(const Scene& sc, const SceneSlice& sl, const Ray& wr
         if (!node.bounds.hit_dist(wr, 1e-4f, best.t, bt)) continue;
         if (node.count > 0) {
             for (int i = 0; i < node.count; ++i) {
-                int oid = sl.tlas_order[node.left_or_first + i];
-                if (!sl.cur_visible[oid]) continue;
+                TLASRef ref = sl.tlas_order[node.left_or_first + i];
+                int oid = ref.is_inst ? sl.instances[ref.index].master_obj_idx : ref.index;
+                if (oid < 0 || oid >= static_cast<int>(sc.objects.size())) continue;
+                bool vis = ref.is_inst ? sl.instances[ref.index].cur_visible : (sl.cur_visible[oid] != 0);
+                if (!vis) continue;
+
                 const SceneObject& obj = sc.objects[oid];
-                const Mat4& inv_m = sl.inv_world_mats[oid];
+                const Mat4& inv_m = ref.is_inst ? sl.instances[ref.index].inv_world_mat : sl.inv_world_mats[oid];
+                const AABB& wb = ref.is_inst ? sl.instances[ref.index].world_bounds : sl.world_bounds[oid];
+                int lod = allow_lod ? pick_distance_lod(obj, wb, wr.origin) : 0;
+                const BVH& blas = obj.get_lod_blas(lod);
+                const Mesh& mref = obj.get_lod_mesh(lod);
+
                 Vec3 lo = inv_m.transform_point(wr.origin);
                 Vec3 ld_raw = inv_m.transform_vector(wr.dir);
                 float ld_len = length(ld_raw);
@@ -87,7 +137,7 @@ inline bool trace_slice_ray(const Scene& sc, const SceneSlice& sl, const Ray& wr
                 float local_tmax = best.t * ld_len;
 
                 HitRecord hr;
-                if (obj.blas.trace_ray(lr, local_tmax, hr)) {
+                if (blas.trace_ray(lr, local_tmax, hr)) {
                     float world_t = hr.t / ld_len;
                     if (world_t > 1e-4f && world_t < best.t) {
                         best.hit = true;
@@ -100,12 +150,13 @@ inline bool trace_slice_ray(const Scene& sc, const SceneSlice& sl, const Ray& wr
                         best.world_point = wr.origin + wr.dir * world_t;
                         best.world_normal = inv_m.transform_normal_from_inv(hr.normal);
 
-                        if (obj.mesh.uvs.size() == obj.mesh.verts.size() && hr.tri_idx >= 0) {
-                            const auto& tr = obj.mesh.tris[hr.tri_idx];
+                        if (mref.uvs.size() == mref.verts.size() && hr.tri_idx >= 0 &&
+                            static_cast<size_t>(hr.tri_idx) < mref.tris.size()) {
+                            const auto& tr = mref.tris[hr.tri_idx];
                             float w = 1.0f - hr.u - hr.v;
-                            Vec2 u0 = obj.mesh.uvs[tr[0]];
-                            Vec2 u1 = obj.mesh.uvs[tr[1]];
-                            Vec2 u2 = obj.mesh.uvs[tr[2]];
+                            Vec2 u0 = mref.uvs[tr[0]];
+                            Vec2 u1 = mref.uvs[tr[1]];
+                            Vec2 u2 = mref.uvs[tr[2]];
                             best.uv = {w * u0.x + hr.u * u1.x + hr.v * u2.x,
                                        w * u0.y + hr.u * u1.y + hr.v * u2.y};
                         } else {
@@ -140,11 +191,14 @@ inline bool trace_slice_shadow(const Scene& sc, const SceneSlice& sl, const Ray&
         if (!node.bounds.hit(wr, 1e-4f, tmax)) continue;
         if (node.count > 0) {
             for (int i = 0; i < node.count; ++i) {
-                int oid = sl.tlas_order[node.left_or_first + i];
-                if (!sl.cur_visible[oid]) continue;
+                TLASRef ref = sl.tlas_order[node.left_or_first + i];
+                int oid = ref.is_inst ? sl.instances[ref.index].master_obj_idx : ref.index;
+                if (oid < 0 || oid >= static_cast<int>(sc.objects.size())) continue;
+                bool vis = ref.is_inst ? sl.instances[ref.index].cur_visible : (sl.cur_visible[oid] != 0);
+                if (!vis) continue;
                 const SceneObject& obj = sc.objects[oid];
                 if (obj.mesh.mat.transmission > 0.7f) continue;
-                const Mat4& inv_m = sl.inv_world_mats[oid];
+                const Mat4& inv_m = ref.is_inst ? sl.instances[ref.index].inv_world_mat : sl.inv_world_mats[oid];
                 Vec3 lo = inv_m.transform_point(wr.origin);
                 Vec3 ld_raw = inv_m.transform_vector(wr.dir);
                 float ld_len = length(ld_raw);
@@ -185,7 +239,6 @@ inline Vec3 evaluate_scene_env(const Scene& sc, const Vec3& dir) {
     return lerp(Vec3(0.03f, 0.035f, 0.05f), Vec3(0.11f, 0.13f, 0.18f), t);
 }
 
-// Compute emissive particle VFX glow accumulated along primary/secondary ray up to tmax
 inline Vec3 trace_particles_glow(const SceneSlice& sl, const Ray& r, float tmax) {
     if (sl.particles.empty()) return {0, 0, 0};
     Vec3 glow(0, 0, 0);
@@ -198,12 +251,43 @@ inline Vec3 trace_particles_glow(const SceneSlice& sl, const Ray& r, float tmax)
         float d2 = length_sq(closest - p.pos);
         float r2 = p.radius * p.radius;
         if (d2 < r2) {
-            // Soft volumetric radial glow core
             float falloff = std::pow(1.0f - d2 / r2, 1.35f);
             glow += p.color * (p.emission * p.alpha * falloff * 0.65f);
         }
     }
     return glow;
+}
+
+inline void sample_fluid_voxel(const Scene& sc, const SceneSlice& sl, const Vec3& wp,
+                               float& out_dens, float& out_temp) {
+    out_dens = 0.0f;
+    out_temp = 0.0f;
+    if (!sc.fluid.enabled || sl.cur_fluid.density.empty()) return;
+    const auto& fl = sc.fluid;
+    if (wp.x < fl.bounds_min.x || wp.x > fl.bounds_max.x ||
+        wp.y < fl.bounds_min.y || wp.y > fl.bounds_max.y ||
+        wp.z < fl.bounds_min.z || wp.z > fl.bounds_max.z) return;
+    Vec3 ext = fl.bounds_max - fl.bounds_min;
+    float fx = std::clamp(((wp.x - fl.bounds_min.x) / std::max(1e-4f, ext.x)) * (fl.nx - 1), 0.0f, static_cast<float>(fl.nx - 1));
+    float fy = std::clamp(((wp.y - fl.bounds_min.y) / std::max(1e-4f, ext.y)) * (fl.ny - 1), 0.0f, static_cast<float>(fl.ny - 1));
+    float fz = std::clamp(((wp.z - fl.bounds_min.z) / std::max(1e-4f, ext.z)) * (fl.nz - 1), 0.0f, static_cast<float>(fl.nz - 1));
+    int x0 = static_cast<int>(fx), y0 = static_cast<int>(fy), z0 = static_cast<int>(fz);
+    int x1 = std::min(fl.nx - 1, x0 + 1), y1 = std::min(fl.ny - 1, y0 + 1), z1 = std::min(fl.nz - 1, z0 + 1);
+    float tx = fx - x0, ty = fy - y0, tz = fz - z0;
+    auto at = [&](int x, int y, int z, const std::vector<uint8_t>& arr) -> float {
+        size_t id = (static_cast<size_t>(z) * fl.ny + y) * fl.nx + x;
+        return id < arr.size() ? (arr[id] / 255.0f) : 0.0f;
+    };
+    auto flerp = [](float a, float b, float t) -> float { return a + (b - a) * t; };
+    auto tri = [&](const std::vector<uint8_t>& arr) -> float {
+        float c00 = flerp(at(x0,y0,z0,arr), at(x1,y0,z0,arr), tx);
+        float c10 = flerp(at(x0,y1,z0,arr), at(x1,y1,z0,arr), tx);
+        float c01 = flerp(at(x0,y0,z1,arr), at(x1,y0,z1,arr), tx);
+        float c11 = flerp(at(x0,y1,z1,arr), at(x1,y1,z1,arr), tx);
+        return flerp(flerp(c00, c10, ty), flerp(c01, c11, ty), tz);
+    };
+    out_dens = tri(sl.cur_fluid.density) * fl.density_scale;
+    out_temp = tri(sl.cur_fluid.temp);
 }
 
 inline Vec3 eval_direct_lights(const Scene& sc, const SceneSlice& sl, const Vec3& p, const Vec3& n, const Vec3& v,
@@ -217,7 +301,6 @@ inline Vec3 eval_direct_lights(const Scene& sc, const SceneSlice& sl, const Vec3
         float raw_ndl = dot(n, ldir);
         float ndl = std::max(0.0f, raw_ndl);
 
-        // Wrap-diffuse + backlit translucency for Subsurface Scattering materials (wax, foliage, crystals, marble)
         if (!is_floor && subsurface > 0.01f) {
             float wrap = subsurface * 0.65f;
             float wrap_ndl = std::clamp((raw_ndl + wrap) / (1.0f + wrap), 0.0f, 1.0f);
@@ -226,7 +309,6 @@ inline Vec3 eval_direct_lights(const Scene& sc, const SceneSlice& sl, const Vec3
             if (!occ_sss) {
                 total += sss_color * rad * (wrap_ndl * subsurface * 0.55f / static_cast<float>(PI));
             }
-            // Forward-scattered glow even through thin backside
             total += sss_color * rad * (backlit * subsurface * 0.45f);
         }
 
@@ -301,73 +383,88 @@ inline Vec3 eval_direct_lights(const Scene& sc, const SceneSlice& sl, const Vec3
     return total;
 }
 
-// Single-scattering Volumetric Ray March with Henyey-Greenstein God-Rays along primary ray [0..max_t]
+// Single-scattering Volumetric + 3D Smoke/Fire Fluid Grid Ray March
 inline void accumulate_volumetric_fog(const Scene& sc, const SceneSlice& sl, const Ray& r, float max_t, Rng& rng,
-                                      Vec3& out_inscatter, float& out_transmittance) {
+                                      Vec3& out_inscatter, float& out_transmittance, bool with_shadows = true) {
     out_inscatter = {0, 0, 0};
     out_transmittance = 1.0f;
-    if (!sc.fog.enabled || sc.fog.density <= 1e-6f) return;
+    bool has_fog = sc.fog.enabled && sc.fog.density > 1e-6f;
+    bool has_fluid = sc.fluid.enabled && !sl.cur_fluid.density.empty();
+    if (!has_fog && !has_fluid) return;
 
     float march_dist = std::min(max_t, 160.0f);
-    if (sc.fog.volumetric_steps <= 0 || sc.lights.empty()) {
+    if (!has_fluid && (sc.fog.volumetric_steps <= 0 || sc.lights.empty())) {
         out_transmittance = std::exp(-march_dist * sc.fog.density);
         out_inscatter = sc.fog.color * (1.0f - out_transmittance);
         return;
     }
 
-    int steps = std::clamp(sc.fog.volumetric_steps, 4, 24);
+    int steps = has_fluid ? std::max(20, sc.fog.volumetric_steps) : std::clamp(sc.fog.volumetric_steps, 4, 24);
     float dt = march_dist / static_cast<float>(steps);
     float trans = 1.0f;
     Vec3 accum(0, 0, 0);
 
     for (int s = 0; s < steps; ++s) {
-        float dist = (static_cast<float>(s) + rng.next_f32()) * dt;
+        float jitter_s = has_fluid ? (0.35f + 0.30f * rng.next_f32()) : rng.next_f32();
+        float dist = (static_cast<float>(s) + jitter_s) * dt;
         Vec3 wp = r.origin + r.dir * dist;
         float h_rel = std::max(0.0f, wp.y - sc.floor_y);
-        float sigma = sc.fog.density * std::exp(-h_rel * sc.fog.height_falloff);
+        float sigma_fog = has_fog ? sc.fog.density * std::exp(-h_rel * sc.fog.height_falloff) : 0.0f;
+        float fl_d = 0.0f, fl_t = 0.0f;
+        if (has_fluid) sample_fluid_voxel(sc, sl, wp, fl_d, fl_t);
+        float sigma = sigma_fog + fl_d;
+        if (sigma <= 1e-6f && fl_t <= 1e-4f) continue;
+
         float step_t = std::exp(-sigma * dt);
 
         Vec3 in_light(0, 0, 0);
-        for (const auto& l : sc.lights) {
-            if (l.type == LightType::StudioHDRI) continue;
-            Vec3 ldir{0, 1, 0};
-            float ldist = 1e20f;
-            Vec3 lrad{0, 0, 0};
-            if (l.type == LightType::Sun) {
-                ldir = normalize(-l.direction);
-                lrad = l.color * l.intensity * 0.65f;
-            } else if (l.type == LightType::Point) {
-                Vec3 to_l = l.position - wp;
-                float d = length(to_l);
-                if (d < 1e-3f) continue;
-                ldir = to_l / d;
-                ldist = d;
-                lrad = l.color * (l.intensity / std::max(1.0f, d * d * 0.0025f));
-            } else if (l.type == LightType::Spot) {
-                Vec3 to_l = l.position - wp;
-                float d = length(to_l);
-                if (d < 1e-3f) continue;
-                ldir = to_l / d;
-                ldist = d;
-                float cos_ang = dot(-ldir, l.direction);
-                float cos_cut = std::cos(l.spot_angle_deg * static_cast<float>(PI / 180.0));
-                if (cos_ang <= cos_cut) continue;
-                float cone = std::clamp((cos_ang - cos_cut) / std::max(1e-4f, 1.0f - cos_cut), 0.0f, 1.0f);
-                lrad = l.color * (l.intensity * (cone * cone) / std::max(1.0f, d * d * 0.0018f));
-            } else if (l.type == LightType::AreaRect) {
-                Vec3 to_l = l.position - wp;
-                float d = length(to_l);
-                if (d < 1e-3f) continue;
-                ldir = to_l / d;
-                ldist = d;
-                lrad = l.color * (l.intensity / std::max(1.0f, d * d * 0.0022f));
-            }
-            if (!trace_slice_shadow(sc, sl, Ray(wp, ldir), ldist)) {
-                float phase = hg_phase(dot(r.dir, ldir), sc.fog.anisotropy);
-                in_light += lrad * phase * 4.5f;
+        if (has_fog || fl_d > 1e-4f) {
+            for (const auto& l : sc.lights) {
+                if (l.type == LightType::StudioHDRI) continue;
+                Vec3 ldir{0, 1, 0};
+                float ldist = 1e20f;
+                Vec3 lrad{0, 0, 0};
+                if (l.type == LightType::Sun) {
+                    ldir = normalize(-l.direction);
+                    lrad = l.color * l.intensity * 0.65f;
+                } else if (l.type == LightType::Point) {
+                    Vec3 to_l = l.position - wp;
+                    float d = length(to_l);
+                    if (d < 1e-3f) continue;
+                    ldir = to_l / d;
+                    ldist = d;
+                    lrad = l.color * (l.intensity / std::max(1.0f, d * d * 0.0025f));
+                } else if (l.type == LightType::Spot) {
+                    Vec3 to_l = l.position - wp;
+                    float d = length(to_l);
+                    if (d < 1e-3f) continue;
+                    ldir = to_l / d;
+                    ldist = d;
+                    float cos_ang = dot(-ldir, l.direction);
+                    float cos_cut = std::cos(l.spot_angle_deg * static_cast<float>(PI / 180.0));
+                    if (cos_ang <= cos_cut) continue;
+                    float cone = std::clamp((cos_ang - cos_cut) / std::max(1e-4f, 1.0f - cos_cut), 0.0f, 1.0f);
+                    lrad = l.color * (l.intensity * (cone * cone) / std::max(1.0f, d * d * 0.0018f));
+                } else if (l.type == LightType::AreaRect) {
+                    Vec3 to_l = l.position - wp;
+                    float d = length(to_l);
+                    if (d < 1e-3f) continue;
+                    ldir = to_l / d;
+                    ldist = d;
+                    lrad = l.color * (l.intensity / std::max(1.0f, d * d * 0.0022f));
+                }
+                if (!with_shadows || !trace_slice_shadow(sc, sl, Ray(wp, ldir), ldist)) {
+                    float phase = hg_phase(dot(r.dir, ldir), sc.fog.anisotropy);
+                    in_light += lrad * phase * 4.5f;
+                }
             }
         }
-        Vec3 step_scatter = (in_light * sc.fog.scatter_albedo + sc.fog.color * 0.45f) * (sigma * dt);
+
+        Vec3 step_scatter = (in_light * sc.fog.scatter_albedo + sc.fog.color * 0.45f) * (sigma_fog * dt);
+        if (has_fluid) {
+            step_scatter += (in_light * 0.45f + sc.fluid.smoke_color * 0.9f) * (fl_d * dt);
+            step_scatter += sc.fluid.fire_color * (fl_t * sc.fluid.fire_intensity * 0.22f * dt);
+        }
         accum += step_scatter * trans;
         trans *= step_t;
     }
@@ -382,141 +479,116 @@ struct PrimaryGuide {
     Vec3 albedo{0.1f, 0.1f, 0.1f};
 };
 
-inline Vec3 trace_scene_path(Ray r, const Scene& sc, const SceneSlice& sl, int max_bounces, Rng& rng, PrimaryGuide* out_guide) {
+// Trace remaining bounces starting from an already-located mesh intersection (used by PathTrace AND Hybrid)
+inline Vec3 shade_scene_surface_path(const Ray& primary_ray, const SceneHit& first_hit,
+                                     const Scene& sc, const SceneSlice& sl, int max_bounces, Rng& rng,
+                                     bool secondary_ray_for_all = true) {
     Vec3 throughput(1, 1, 1);
     Vec3 radiance(0, 0, 0);
+    Ray r = primary_ray;
+    SceneHit hit = first_hit;
 
     for (int bounce = 0; bounce < max_bounces; ++bounce) {
-        SceneHit hit;
-        bool hit_mesh = trace_slice_ray(sc, sl, r, 1e20f, hit);
-
-        float floor_t = 1e20f;
-        bool hit_floor = false;
-        if (sc.show_floor && std::fabs(r.dir.y) > 1e-6f) {
-            float t = (sc.floor_y - r.origin.y) / r.dir.y;
-            if (t > 1e-3f && t < 600.0f && t < (hit_mesh ? hit.t : 1e20f)) {
-                floor_t = t;
-                hit_floor = true;
+        if (bounce > 0) {
+            bool hit_mesh = trace_slice_ray(sc, sl, r, 1e20f, hit);
+            float floor_t = 1e20f;
+            bool hit_floor = false;
+            if (sc.show_floor && std::fabs(r.dir.y) > 1e-6f) {
+                float t = (sc.floor_y - r.origin.y) / r.dir.y;
+                if (t > 1e-3f && t < 600.0f && t < (hit_mesh ? hit.t : 1e20f)) {
+                    floor_t = t;
+                    hit_floor = true;
+                }
+            }
+            if (!hit_mesh && !hit_floor) {
+                radiance += throughput * evaluate_scene_env(sc, r.dir);
+                break;
+            }
+            if (hit_floor) {
+                Vec3 p = r.origin + r.dir * floor_t;
+                Vec3 n(0, 1, 0);
+                Vec3 ext = sc.scene_bounds.extent();
+                float grid_step = std::max(4.0f, std::round(std::max(ext.x, ext.z) / 8.0f));
+                float gx = std::fabs(std::fmod(std::fabs(p.x) + grid_step * 0.5f, grid_step) - grid_step * 0.5f);
+                float gz = std::fabs(std::fmod(std::fabs(p.z) + grid_step * 0.5f, grid_step) - grid_step * 0.5f);
+                float dist_fade = std::exp(-length(Vec3(p.x, 0, p.z)) / std::max(25.0f, grid_step * 18.0f));
+                bool on_line = (gx < grid_step * 0.02f || gz < grid_step * 0.02f);
+                Vec3 floor_alb = on_line ? (sc.floor_color * 1.65f + Vec3(0.05f, 0.06f, 0.08f)) : sc.floor_color;
+                floor_alb = lerp(sc.floor_color * 0.55f, floor_alb, dist_fade);
+                Vec3 direct = eval_direct_lights(sc, sl, p, n, -r.dir, floor_alb, 0.0f, 0.65f, 0.0f, 0.0f, {0, 0, 0}, true, rng);
+                radiance += throughput * direct;
+                throughput *= floor_alb * 0.85f;
+                r = Ray(p + n * 2e-3f, sample_cosine_hemisphere(n, rng));
+                continue;
             }
         }
 
-        float closest_t = hit_floor ? floor_t : (hit_mesh ? hit.t : 160.0f);
+        const SceneObject& obj = sc.objects[hit.obj_idx];
+        const Material& mat = obj.mesh.mat;
+        EvaluatedSurface surf = evaluate_material_texture(&sc.tex_cache, mat, hit.local_point, hit.uv, hit.world_normal);
 
-        // Add glowing emissive particles along segment
-        Vec3 p_glow = trace_particles_glow(sl, r, closest_t);
-        if (length_sq(p_glow) > 1e-6f) {
-            radiance += throughput * p_glow;
+        Vec3 p = hit.world_point;
+        Vec3 n = surf.normal;
+        bool front_face = dot(r.dir, n) < 0.0f;
+        if (!front_face) n = -n;
+        Vec3 v = -r.dir;
+
+        if (sl.cur_emission[hit.obj_idx] > 0.0f) {
+            radiance += throughput * mat.emission * sl.cur_emission[hit.obj_idx];
         }
 
-        // Ray-march volumetric fog/god-rays on primary ray
-        if (bounce == 0 && sc.fog.enabled) {
-            Vec3 vol_inscatter;
-            float vol_trans = 1.0f;
-            accumulate_volumetric_fog(sc, sl, r, closest_t, rng, vol_inscatter, vol_trans);
-            radiance += throughput * vol_inscatter;
-            throughput *= vol_trans;
-        }
-
-        if (!hit_mesh && !hit_floor) {
-            Vec3 env = evaluate_scene_env(sc, r.dir);
-            radiance += throughput * env;
-            if (bounce == 0 && out_guide) {
-                out_guide->depth = 500.0f;
-                out_guide->normal = -r.dir;
-                out_guide->albedo = clamp01(env);
+        if (mat.transmission > 0.05f && rng.next_f32() < mat.transmission) {
+            float ior = std::max(1.01f, mat.ior);
+            float eta = front_face ? (1.0f / ior) : ior;
+            float cos_i = std::min(1.0f, dot(v, n));
+            float sin_t2 = eta * eta * (1.0f - cos_i * cos_i);
+            float r0 = (1.0f - ior) / (1.0f + ior); r0 *= r0;
+            float schlick = r0 + (1.0f - r0) * std::pow(1.0f - cos_i, 5.0f);
+            Vec3 next_dir;
+            Vec3 offset_n = n;
+            if (sin_t2 > 1.0f || rng.next_f32() < schlick) {
+                next_dir = reflect(-v, n);
+            } else {
+                float cos_t = std::sqrt(1.0f - sin_t2);
+                next_dir = normalize((-v) * eta + n * (eta * cos_i - cos_t));
+                offset_n = -n;
             }
+            throughput *= lerp(Vec3(1, 1, 1), surf.albedo, front_face ? 0.15f : 0.35f);
+            r = Ray(p + offset_n * 4e-3f, next_dir);
+            continue;
+        }
+
+        float rough = std::clamp(surf.roughness, 0.04f, 1.0f);
+        float alpha = rough * rough;
+        Vec3 f0 = lerp(Vec3(0.04f, 0.04f, 0.04f), surf.albedo, mat.metallic);
+        Vec3 F_view = fresnel_schlick(std::max(0.0f, dot(n, v)), f0);
+
+        Vec3 direct = eval_direct_lights(sc, sl, p, n, v, surf.albedo, mat.metallic, rough, mat.clearcoat,
+                                         mat.subsurface, mat.subsurface_color, false, rng);
+        radiance += throughput * direct;
+
+        // In selective Hybrid mode, rough non-metals skip secondary BVH rays and use fast Studio IBL!
+        if (!secondary_ray_for_all && bounce == 0 && mat.metallic <= 0.15f && rough >= 0.48f && mat.transmission <= 0.05f) {
+            Vec3 env_diff = evaluate_scene_env(sc, n) * (1.0f - mat.metallic) * surf.albedo * 0.45f;
+            Vec3 refl_dir = reflect(-v, n);
+            Vec3 env_spec = evaluate_scene_env(sc, refl_dir) * F_view * (1.0f - rough * 0.65f);
+            radiance += throughput * (env_diff + env_spec);
             break;
         }
 
-        if (hit_floor) {
-            Vec3 p = r.origin + r.dir * floor_t;
-            Vec3 n(0, 1, 0);
-            Vec3 ext = sc.scene_bounds.extent();
-            float grid_step = std::max(4.0f, std::round(std::max(ext.x, ext.z) / 8.0f));
-            float gx = std::fabs(std::fmod(std::fabs(p.x) + grid_step * 0.5f, grid_step) - grid_step * 0.5f);
-            float gz = std::fabs(std::fmod(std::fabs(p.z) + grid_step * 0.5f, grid_step) - grid_step * 0.5f);
-            float dist_fade = std::exp(-length(Vec3(p.x, 0, p.z)) / std::max(25.0f, grid_step * 18.0f));
-            bool on_line = (gx < grid_step * 0.02f || gz < grid_step * 0.02f);
-            Vec3 floor_alb = on_line ? (sc.floor_color * 1.65f + Vec3(0.05f, 0.06f, 0.08f)) : sc.floor_color;
-            floor_alb = lerp(sc.floor_color * 0.55f, floor_alb, dist_fade);
-
-            if (bounce == 0 && out_guide) {
-                out_guide->depth = floor_t;
-                out_guide->normal = n;
-                out_guide->albedo = floor_alb;
-            }
-
-            Vec3 direct = eval_direct_lights(sc, sl, p, n, -r.dir, floor_alb, 0.0f, 0.65f, 0.0f, 0.0f, {0, 0, 0}, true, rng);
-            radiance += throughput * direct;
-            throughput *= floor_alb * 0.85f;
-            r = Ray(p + n * 2e-3f, sample_cosine_hemisphere(n, rng));
+        float spec_prob = std::clamp(0.5f * mat.metallic + 0.35f * (1.0f - rough) + 0.15f * F_view.x, 0.1f, 0.92f);
+        if (rng.next_f32() < spec_prob) {
+            Vec3 h = sample_ggx_half(n, alpha, rng);
+            Vec3 next_dir = reflect(-v, h);
+            if (dot(next_dir, n) <= 0.0f) break;
+            Vec3 F = fresnel_schlick(std::max(0.0f, dot(h, v)), f0);
+            throughput *= F / spec_prob;
+            r = Ray(p + n * 4e-3f, next_dir);
         } else {
-            const SceneObject& obj = sc.objects[hit.obj_idx];
-            const Material& mat = obj.mesh.mat;
-            EvaluatedSurface surf = evaluate_material_texture(&sc.tex_cache, mat, hit.local_point, hit.uv, hit.world_normal);
-
-            Vec3 p = hit.world_point;
-            Vec3 n = surf.normal;
-            bool front_face = dot(r.dir, n) < 0.0f;
-            if (!front_face) n = -n;
-            Vec3 v = -r.dir;
-
-            if (bounce == 0 && out_guide) {
-                out_guide->depth = hit.t;
-                out_guide->normal = n;
-                out_guide->albedo = surf.albedo;
-            }
-
-            if (sl.cur_emission[hit.obj_idx] > 0.0f) {
-                radiance += throughput * mat.emission * sl.cur_emission[hit.obj_idx];
-            }
-
-            // Dielectric glass refraction
-            if (mat.transmission > 0.05f && rng.next_f32() < mat.transmission) {
-                float ior = std::max(1.01f, mat.ior);
-                float eta = front_face ? (1.0f / ior) : ior;
-                float cos_i = std::min(1.0f, dot(v, n));
-                float sin_t2 = eta * eta * (1.0f - cos_i * cos_i);
-                float r0 = (1.0f - ior) / (1.0f + ior); r0 *= r0;
-                float schlick = r0 + (1.0f - r0) * std::pow(1.0f - cos_i, 5.0f);
-                Vec3 next_dir;
-                Vec3 offset_n = n;
-                if (sin_t2 > 1.0f || rng.next_f32() < schlick) {
-                    next_dir = reflect(-v, n);
-                } else {
-                    float cos_t = std::sqrt(1.0f - sin_t2);
-                    next_dir = normalize((-v) * eta + n * (eta * cos_i - cos_t));
-                    offset_n = -n;
-                }
-                throughput *= lerp(Vec3(1, 1, 1), surf.albedo, front_face ? 0.15f : 0.35f);
-                r = Ray(p + offset_n * 4e-3f, next_dir);
-                continue;
-            }
-
-            float rough = std::clamp(surf.roughness, 0.04f, 1.0f);
-            float alpha = rough * rough;
-            Vec3 f0 = lerp(Vec3(0.04f, 0.04f, 0.04f), surf.albedo, mat.metallic);
-            Vec3 F_view = fresnel_schlick(std::max(0.0f, dot(n, v)), f0);
-
-            Vec3 direct = eval_direct_lights(sc, sl, p, n, v, surf.albedo, mat.metallic, rough, mat.clearcoat,
-                                             mat.subsurface, mat.subsurface_color, false, rng);
-            radiance += throughput * direct;
-
-            // Indirect bounce (GGX specular vs cosine/subsurface diffuse)
-            float spec_prob = std::clamp(0.5f * mat.metallic + 0.35f * (1.0f - rough) + 0.15f * F_view.x, 0.1f, 0.92f);
-            if (rng.next_f32() < spec_prob) {
-                Vec3 h = sample_ggx_half(n, alpha, rng);
-                Vec3 next_dir = reflect(-v, h);
-                if (dot(next_dir, n) <= 0.0f) break;
-                Vec3 F = fresnel_schlick(std::max(0.0f, dot(h, v)), f0);
-                throughput *= F / spec_prob;
-                r = Ray(p + n * 4e-3f, next_dir);
-            } else {
-                Vec3 alb_indirect = (mat.subsurface > 0.05f) ? lerp(surf.albedo, mat.subsurface_color, mat.subsurface * 0.45f) : surf.albedo;
-                Vec3 diff_w = (Vec3(1, 1, 1) - F_view) * (1.0f - mat.metallic) * alb_indirect;
-                throughput *= diff_w / std::max(0.08f, 1.0f - spec_prob);
-                r = Ray(p + n * 4e-3f, sample_cosine_hemisphere(n, rng));
-            }
+            Vec3 alb_indirect = (mat.subsurface > 0.05f) ? lerp(surf.albedo, mat.subsurface_color, mat.subsurface * 0.45f) : surf.albedo;
+            Vec3 diff_w = (Vec3(1, 1, 1) - F_view) * (1.0f - mat.metallic) * alb_indirect;
+            throughput *= diff_w / std::max(0.08f, 1.0f - spec_prob);
+            r = Ray(p + n * 4e-3f, sample_cosine_hemisphere(n, rng));
         }
 
         if (bounce >= 2) {
@@ -528,68 +600,821 @@ inline Vec3 trace_scene_path(Ray r, const Scene& sc, const SceneSlice& sl, int m
     return radiance;
 }
 
-// Render from one or more motion-blur slices into RGB8 buffer
-inline std::vector<uint8_t> render_scene_slices_rgb(const Scene& sc, const std::vector<SceneSlice>& slices,
-                                                    const RenderSettings& cfg) {
-    int w = cfg.width, h = cfg.height;
+inline Vec3 trace_scene_path(Ray r, const Scene& sc, const SceneSlice& sl, int max_bounces, Rng& rng, PrimaryGuide* out_guide) {
+    Vec3 throughput(1, 1, 1);
+    Vec3 radiance(0, 0, 0);
+
+    SceneHit hit;
+    bool hit_mesh = trace_slice_ray(sc, sl, r, 1e20f, hit);
+
+    float floor_t = 1e20f;
+    bool hit_floor = false;
+    if (sc.show_floor && std::fabs(r.dir.y) > 1e-6f) {
+        float t = (sc.floor_y - r.origin.y) / r.dir.y;
+        if (t > 1e-3f && t < 600.0f && t < (hit_mesh ? hit.t : 1e20f)) {
+            floor_t = t;
+            hit_floor = true;
+        }
+    }
+
+    float closest_t = hit_floor ? floor_t : (hit_mesh ? hit.t : 160.0f);
+
+    Vec3 p_glow = trace_particles_glow(sl, r, closest_t);
+    if (length_sq(p_glow) > 1e-6f) radiance += p_glow;
+
+    if (sc.fog.enabled || (sc.fluid.enabled && !sl.cur_fluid.density.empty())) {
+        Vec3 vol_inscatter;
+        float vol_trans = 1.0f;
+        accumulate_volumetric_fog(sc, sl, r, closest_t, rng, vol_inscatter, vol_trans, true);
+        radiance += vol_inscatter;
+        throughput *= vol_trans;
+    }
+
+    if (!hit_mesh && !hit_floor) {
+        Vec3 env = evaluate_scene_env(sc, r.dir);
+        if (out_guide) {
+            out_guide->depth = 500.0f;
+            out_guide->normal = -r.dir;
+            out_guide->albedo = clamp01(env);
+        }
+        return radiance + throughput * env;
+    }
+
+    if (hit_floor) {
+        Vec3 p = r.origin + r.dir * floor_t;
+        Vec3 n(0, 1, 0);
+        Vec3 ext = sc.scene_bounds.extent();
+        float grid_step = std::max(4.0f, std::round(std::max(ext.x, ext.z) / 8.0f));
+        float gx = std::fabs(std::fmod(std::fabs(p.x) + grid_step * 0.5f, grid_step) - grid_step * 0.5f);
+        float gz = std::fabs(std::fmod(std::fabs(p.z) + grid_step * 0.5f, grid_step) - grid_step * 0.5f);
+        float dist_fade = std::exp(-length(Vec3(p.x, 0, p.z)) / std::max(25.0f, grid_step * 18.0f));
+        bool on_line = (gx < grid_step * 0.02f || gz < grid_step * 0.02f);
+        Vec3 floor_alb = on_line ? (sc.floor_color * 1.65f + Vec3(0.05f, 0.06f, 0.08f)) : sc.floor_color;
+        floor_alb = lerp(sc.floor_color * 0.55f, floor_alb, dist_fade);
+
+        if (out_guide) {
+            out_guide->depth = floor_t;
+            out_guide->normal = n;
+            out_guide->albedo = floor_alb;
+        }
+        Vec3 direct = eval_direct_lights(sc, sl, p, n, -r.dir, floor_alb, 0.0f, 0.65f, 0.0f, 0.0f, {0, 0, 0}, true, rng);
+        radiance += throughput * direct;
+        if (max_bounces > 1) {
+            Vec3 bounce_dir = sample_cosine_hemisphere(n, rng);
+            SceneHit bh;
+            bool bhm = trace_slice_ray(sc, sl, Ray(p + n * 2e-3f, bounce_dir), 1e20f, bh);
+            if (!bhm) {
+                radiance += throughput * floor_alb * 0.85f * evaluate_scene_env(sc, bounce_dir);
+            } else {
+                radiance += throughput * floor_alb * 0.85f *
+                            shade_scene_surface_path(Ray(p + n * 2e-3f, bounce_dir), bh, sc, sl, std::max(1, max_bounces - 1), rng, true);
+            }
+        }
+        return radiance;
+    }
+
+    if (out_guide) {
+        const SceneObject& obj = sc.objects[hit.obj_idx];
+        EvaluatedSurface surf = evaluate_material_texture(&sc.tex_cache, obj.mesh.mat, hit.local_point, hit.uv, hit.world_normal);
+        out_guide->depth = hit.t;
+        out_guide->normal = (dot(r.dir, surf.normal) < 0.0f) ? surf.normal : -surf.normal;
+        out_guide->albedo = surf.albedo;
+    }
+    return radiance + throughput * shade_scene_surface_path(r, hit, sc, sl, max_bounces, rng, true);
+}
+
+// =====================================================================
+// Hyper-Speed Tiled Software Rasterizer & Hybrid Engine (+ Shadow Map + SSAO)
+// =====================================================================
+namespace raster_detail {
+
+struct DrawItem {
+    int oid = 0;
+    int inst_idx = -1; // -1 = master SceneObject
+    int lod = 0;
+    Mat4 world_mat;
+    Mat4 inv_mat;
+};
+
+struct ClipVertex {
+    Vec3 cam_p;
+    Vec3 world_p;
+    Vec3 local_p;
+    Vec3 world_n;
+    Vec2 uv;
+};
+
+struct ScreenTri {
+    int oid;
+    float sx[3], sy[3], inv_z[3];
+    Vec3 wp[3], lp[3], wn[3];
+    Vec2 uv[3];
+    float area;
+    int min_x, max_x, min_y, max_y;
+};
+
+inline bool project_cam_pt(const Camera& cam, int w, int h, const Vec3& cp, float& out_sx, float& out_sy) {
+    if (cp.z <= 0.05f) return false;
+    float u = 0.5f + (cp.x / (cp.z * cam.tan_x)) * 0.5f;
+    float v = 0.5f + (cp.y / (cp.z * cam.tan_y)) * 0.5f;
+    out_sx = u * static_cast<float>(w);
+    out_sy = (1.0f - v) * static_cast<float>(h);
+    return true;
+}
+
+inline void emit_clipped_tris(const Camera& cam, int w, int h, int oid,
+                              const ClipVertex& a, const ClipVertex& b, const ClipVertex& c,
+                              std::vector<ScreenTri>& out_tris) {
+    const float znear = 0.06f;
+    const ClipVertex* in_v[3] = {&a, &b, &c};
+    ClipVertex poly[4];
+    int n_out = 0;
+
+    for (int i = 0; i < 3; ++i) {
+        const ClipVertex& p0 = *in_v[i];
+        const ClipVertex& p1 = *in_v[(i + 1) % 3];
+        bool in0 = (p0.cam_p.z >= znear);
+        bool in1 = (p1.cam_p.z >= znear);
+        auto interp = [&](float t) -> ClipVertex {
+            return {
+                lerp(p0.cam_p, p1.cam_p, t),
+                lerp(p0.world_p, p1.world_p, t),
+                lerp(p0.local_p, p1.local_p, t),
+                normalize(lerp(p0.world_n, p1.world_n, t)),
+                {p0.uv.x + (p1.uv.x - p0.uv.x) * t, p0.uv.y + (p1.uv.y - p0.uv.y) * t}
+            };
+        };
+        if (in0 && in1) {
+            poly[n_out++] = p1;
+        } else if (in0 && !in1) {
+            float t = (znear - p0.cam_p.z) / std::min(-1e-6f, p1.cam_p.z - p0.cam_p.z);
+            poly[n_out++] = interp(std::clamp(t, 0.0f, 1.0f));
+        } else if (!in0 && in1) {
+            float t = (znear - p0.cam_p.z) / std::max(1e-6f, p1.cam_p.z - p0.cam_p.z);
+            poly[n_out++] = interp(std::clamp(t, 0.0f, 1.0f));
+            poly[n_out++] = p1;
+        }
+    }
+
+    for (int ti = 1; ti + 1 < n_out; ++ti) {
+        const ClipVertex* tv[3] = {&poly[0], &poly[ti], &poly[ti + 1]};
+        ScreenTri st{};
+        st.oid = oid;
+        bool ok = true;
+        float fx0 = 1e9f, fx1 = -1e9f, fy0 = 1e9f, fy1 = -1e9f;
+        for (int k = 0; k < 3; ++k) {
+            if (!project_cam_pt(cam, w, h, tv[k]->cam_p, st.sx[k], st.sy[k])) { ok = false; break; }
+            st.inv_z[k] = 1.0f / std::max(0.05f, tv[k]->cam_p.z);
+            st.wp[k] = tv[k]->world_p;
+            st.lp[k] = tv[k]->local_p;
+            st.wn[k] = tv[k]->world_n;
+            st.uv[k] = tv[k]->uv;
+            fx0 = std::min(fx0, st.sx[k]); fx1 = std::max(fx1, st.sx[k]);
+            fy0 = std::min(fy0, st.sy[k]); fy1 = std::max(fy1, st.sy[k]);
+        }
+        if (!ok) continue;
+        st.area = (st.sx[1] - st.sx[0]) * (st.sy[2] - st.sy[0]) - (st.sy[1] - st.sy[0]) * (st.sx[2] - st.sx[0]);
+        if (std::fabs(st.area) < 1e-4f) continue;
+        if (fx1 < 0.0f || fy1 < 0.0f || fx0 >= w || fy0 >= h) continue;
+        st.min_x = std::max(0, static_cast<int>(std::floor(fx0)));
+        st.max_x = std::min(w - 1, static_cast<int>(std::ceil(fx1)));
+        st.min_y = std::max(0, static_cast<int>(std::floor(fy0)));
+        st.max_y = std::min(h - 1, static_cast<int>(std::ceil(fy1)));
+        if (st.min_x <= st.max_x && st.min_y <= st.max_y) out_tris.push_back(st);
+    }
+}
+
+struct GBuffer {
+    int w = 0, h = 0;
+    std::vector<float> z_cam;     // positive z distance along cam.fwd
+    std::vector<int32_t> obj_idx; // -1 = sky, -2 = floor, >=0 = SceneObject index
+    std::vector<Vec3> world_pos;
+    std::vector<Vec3> local_pos;
+    std::vector<Vec2> uv;
+
+    void release() {
+        std::vector<float>().swap(z_cam);
+        std::vector<int32_t>().swap(obj_idx);
+        std::vector<Vec3>().swap(world_pos);
+        std::vector<Vec3>().swap(local_pos);
+        std::vector<Vec2>().swap(uv);
+    }
+};
+
+struct ShadowMap {
+    int res = 512;
+    Vec3 origin{0, 0, 0}, right{1, 0, 0}, up{0, 1, 0}, dir{0, -1, 0};
+    float ortho_half = 50.0f;
+    std::vector<float> depth;
+    bool valid = false;
+};
+
+inline void build_directional_shadow_map(const Scene& sc, const SceneSlice& sl,
+                                         const std::vector<DrawItem>& items, ShadowMap& sm) {
+    sm.res = 512;
+    sm.depth.assign(static_cast<size_t>(sm.res) * sm.res, 1e9f);
+    sm.dir = normalize(Vec3(-0.58f, -0.65f, -0.48f));
+    for (const auto& l : sc.lights) {
+        if (l.type == LightType::Sun) {
+            sm.dir = normalize(l.direction);
+            break;
+        } else if (l.type == LightType::Spot || l.type == LightType::AreaRect) {
+            sm.dir = normalize(sc.scene_bounds.center() - l.position);
+            break;
+        }
+    }
+    Vec3 ctr = sc.scene_bounds.center();
+    float diag = std::max(10.0f, length(sc.scene_bounds.extent()));
+    sm.ortho_half = diag * 0.65f;
+    sm.origin = ctr - sm.dir * (diag * 1.25f);
+    build_onb(sm.dir, sm.right, sm.up);
+    float inv_span = 1.0f / (2.0f * sm.ortho_half);
+
+    size_t lim = std::min<size_t>(items.size(), 1200);
+    for (size_t di = 0; di < lim; ++di) {
+        const auto& it = items[di];
+        const SceneObject& obj = sc.objects[it.oid];
+        if (obj.mesh.mat.transmission > 0.7f) continue;
+        const Mesh& m = obj.get_lod_mesh(std::min(2, it.lod + 1));
+        std::vector<Vec3> lsp(m.verts.size());
+        for (size_t vi = 0; vi < m.verts.size(); ++vi) {
+            Vec3 wp = it.world_mat.transform_point(m.verts[vi]);
+            Vec3 rel = wp - sm.origin;
+            float u = (dot(rel, sm.right) + sm.ortho_half) * inv_span;
+            float v = (dot(rel, sm.up) + sm.ortho_half) * inv_span;
+            float z = dot(rel, sm.dir);
+            lsp[vi] = {u * (sm.res - 1), v * (sm.res - 1), z};
+        }
+        for (const auto& t : m.tris) {
+            const Vec3& a = lsp[t[0]], & b = lsp[t[1]], & c = lsp[t[2]];
+            int x0 = std::max(0, static_cast<int>(std::floor(std::min({a.x, b.x, c.x}))));
+            int x1 = std::min(sm.res - 1, static_cast<int>(std::ceil(std::max({a.x, b.x, c.x}))));
+            int y0 = std::max(0, static_cast<int>(std::floor(std::min({a.y, b.y, c.y}))));
+            int y1 = std::min(sm.res - 1, static_cast<int>(std::ceil(std::max({a.y, b.y, c.y}))));
+            float area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+            if (std::fabs(area) < 1e-4f) continue;
+            float inv_a = 1.0f / area;
+            for (int py = y0; py <= y1; ++py) {
+                for (int px = x0; px <= x1; ++px) {
+                    float cx = px + 0.5f, cy = py + 0.5f;
+                    float w0 = ((b.x - cx) * (c.y - cy) - (b.y - cy) * (c.x - cx)) * inv_a;
+                    float w1 = ((c.x - cx) * (a.y - cy) - (c.y - cy) * (a.x - cx)) * inv_a;
+                    float w2 = 1.0f - w0 - w1;
+                    if (w0 >= -1e-4f && w1 >= -1e-4f && w2 >= -1e-4f) {
+                        float z = w0 * a.z + w1 * b.z + w2 * c.z;
+                        size_t idx = static_cast<size_t>(py) * sm.res + px;
+                        if (z < sm.depth[idx]) sm.depth[idx] = z;
+                    }
+                }
+            }
+        }
+    }
+    (void)sl;
+    sm.valid = true;
+}
+
+inline float sample_shadow_pcf(const ShadowMap& sm, const Vec3& wp) {
+    if (!sm.valid) return 1.0f;
+    Vec3 rel = wp - sm.origin;
+    float inv_span = 1.0f / (2.0f * sm.ortho_half);
+    float u = (dot(rel, sm.right) + sm.ortho_half) * inv_span;
+    float v = (dot(rel, sm.up) + sm.ortho_half) * inv_span;
+    float z = dot(rel, sm.dir);
+    if (u < 0.01f || u > 0.99f || v < 0.01f || v > 0.99f) return 1.0f;
+    float fx = u * (sm.res - 1), fy = v * (sm.res - 1);
+    int ix = std::clamp(static_cast<int>(fx), 0, sm.res - 2);
+    int iy = std::clamp(static_cast<int>(fy), 0, sm.res - 2);
+    float bias = std::max(0.15f, sm.ortho_half * 0.008f);
+    float vis = 0.0f;
+    for (int dy = 0; dy <= 1; ++dy) {
+        for (int dx = 0; dx <= 1; ++dx) {
+            float sd = sm.depth[static_cast<size_t>(iy + dy) * sm.res + (ix + dx)];
+            vis += (z - bias <= sd) ? 1.0f : 0.0f;
+        }
+    }
+    return vis * 0.25f;
+}
+
+} // namespace raster_detail
+
+inline void render_scene_raster_or_hybrid(const Scene& sc, const SceneSlice& sl, const RenderSettings& cfg,
+                                          int w, int h, std::vector<Vec3>& out_hdr,
+                                          std::vector<Vec3>& out_gnorm, std::vector<float>& out_gdepth,
+                                          std::vector<Vec3>& out_galb, RenderStats* stats = nullptr) {
     size_t npix = static_cast<size_t>(w) * h;
+    out_hdr.assign(npix, Vec3(0, 0, 0));
+    out_gnorm.assign(npix, Vec3(0, 1, 0));
+    out_gdepth.assign(npix, 500.0f);
+    out_galb.assign(npix, Vec3(0, 0, 0));
+
+    raster_detail::GBuffer gb;
+    gb.w = w; gb.h = h;
+    gb.z_cam.assign(npix, 1e9f);
+    gb.obj_idx.assign(npix, -1);
+    gb.world_pos.assign(npix, {0, 0, 0});
+    gb.local_pos.assign(npix, {0, 0, 0});
+    gb.uv.assign(npix, {0.5f, 0.5f});
+
+    Frustum frustum = sl.cam.get_frustum(0.05f, 5000.0f);
+    std::vector<raster_detail::DrawItem> items;
+    items.reserve(sc.objects.size() + sl.instances.size());
+
+    int culled = 0;
+    int lod_cnt[3] = {0, 0, 0};
+
+    for (size_t i = 0; i < sc.objects.size(); ++i) {
+        if (!sl.cur_visible[i] || sc.objects[i].mesh.tris.empty()) continue;
+        if (!frustum.intersects_aabb(sl.world_bounds[i])) { culled++; continue; }
+        int lod = pick_distance_lod(sc.objects[i], sl.world_bounds[i], sl.cam.origin);
+        lod_cnt[lod]++;
+        items.push_back({static_cast<int>(i), -1, lod, sl.world_mats[i], sl.inv_world_mats[i]});
+    }
+    for (size_t ii = 0; ii < sl.instances.size(); ++ii) {
+        const auto& inst = sl.instances[ii];
+        if (!inst.cur_visible || inst.master_obj_idx < 0 || inst.master_obj_idx >= static_cast<int>(sc.objects.size())) continue;
+        const auto& mobj = sc.objects[inst.master_obj_idx];
+        if (mobj.mesh.tris.empty()) continue;
+        if (!frustum.intersects_aabb(inst.world_bounds)) { culled++; continue; }
+        int lod = pick_distance_lod(mobj, inst.world_bounds, sl.cam.origin);
+        lod_cnt[lod]++;
+        items.push_back({inst.master_obj_idx, static_cast<int>(ii), lod, inst.world_mat, inst.inv_world_mat});
+    }
+
+    if (stats) {
+        stats->visible_draw_items = static_cast<int>(items.size());
+        stats->culled_draw_items = culled;
+        stats->lod0_used = lod_cnt[0];
+        stats->lod1_used = lod_cnt[1];
+        stats->lod2_used = lod_cnt[2];
+    }
+
+    // Batched Tiled Software G-Buffer Rasterizer (bounded peak memory for 10,000+ instances)
+    constexpr int TILE = 32;
+    int tx_count = (w + TILE - 1) / TILE;
+    int ty_count = (h + TILE - 1) / TILE;
+    int ntiles = tx_count * ty_count;
+    constexpr size_t BATCH = 256;
+
+    for (size_t b0 = 0; b0 < items.size(); b0 += BATCH) {
+        size_t b1 = std::min(items.size(), b0 + BATCH);
+        size_t bcnt = b1 - b0;
+        std::vector<std::vector<raster_detail::ScreenTri>> per_item_tris(bcnt);
+
+        #pragma omp parallel for schedule(dynamic, 4)
+        for (size_t bi = 0; bi < bcnt; ++bi) {
+            const auto& it = items[b0 + bi];
+            const SceneObject& obj = sc.objects[it.oid];
+            const Mesh& m = obj.get_lod_mesh(it.lod);
+            const BVH& bl = obj.get_lod_blas(it.lod);
+            bool has_uv = (m.uvs.size() == m.verts.size());
+            bool has_sn = (bl.smooth_normals.size() == m.tris.size() * 3);
+
+            std::vector<Vec3> wps(m.verts.size()), cps(m.verts.size());
+            for (size_t vi = 0; vi < m.verts.size(); ++vi) {
+                Vec3 wp = it.world_mat.transform_point(m.verts[vi]);
+                wps[vi] = wp;
+                Vec3 rel = wp - sl.cam.origin;
+                cps[vi] = {dot(rel, sl.cam.right), dot(rel, sl.cam.cam_up), dot(rel, sl.cam.fwd)};
+            }
+
+            per_item_tris[bi].reserve(m.tris.size());
+            for (size_t ti = 0; ti < m.tris.size(); ++ti) {
+                const auto& tr = m.tris[ti];
+                const Vec3& c0 = cps[tr[0]], & c1 = cps[tr[1]], & c2 = cps[tr[2]];
+                if (c0.z <= 0.06f && c1.z <= 0.06f && c2.z <= 0.06f) continue;
+
+                Vec3 fn = normalize(cross(wps[tr[1]] - wps[tr[0]], wps[tr[2]] - wps[tr[0]]));
+                Vec3 wn0 = has_sn ? it.inv_mat.transform_normal_from_inv(bl.smooth_normals[ti * 3 + 0]) : fn;
+                Vec3 wn1 = has_sn ? it.inv_mat.transform_normal_from_inv(bl.smooth_normals[ti * 3 + 1]) : fn;
+                Vec3 wn2 = has_sn ? it.inv_mat.transform_normal_from_inv(bl.smooth_normals[ti * 3 + 2]) : fn;
+
+                raster_detail::ClipVertex va{c0, wps[tr[0]], m.verts[tr[0]], wn0, has_uv ? m.uvs[tr[0]] : Vec2{0.5f, 0.5f}};
+                raster_detail::ClipVertex vb{c1, wps[tr[1]], m.verts[tr[1]], wn1, has_uv ? m.uvs[tr[1]] : Vec2{0.5f, 0.5f}};
+                raster_detail::ClipVertex vc{c2, wps[tr[2]], m.verts[tr[2]], wn2, has_uv ? m.uvs[tr[2]] : Vec2{0.5f, 0.5f}};
+                raster_detail::emit_clipped_tris(sl.cam, w, h, it.oid, va, vb, vc, per_item_tris[bi]);
+            }
+        }
+
+        // Flatten & tile-bin batch triangles
+        std::vector<const raster_detail::ScreenTri*> batch_tris;
+        size_t total_bt = 0;
+        for (const auto& v : per_item_tris) total_bt += v.size();
+        batch_tris.reserve(total_bt);
+        for (const auto& v : per_item_tris) {
+            for (const auto& st : v) batch_tris.push_back(&st);
+        }
+
+        std::vector<std::vector<int>> tile_bins(ntiles);
+        for (size_t tidx = 0; tidx < batch_tris.size(); ++tidx) {
+            const auto* st = batch_tris[tidx];
+            int tx0 = st->min_x / TILE, tx1 = st->max_x / TILE;
+            int ty0 = st->min_y / TILE, ty1 = st->max_y / TILE;
+            for (int ty = ty0; ty <= ty1; ++ty) {
+                for (int tx = tx0; tx <= tx1; ++tx) {
+                    tile_bins[ty * tx_count + tx].push_back(static_cast<int>(tidx));
+                }
+            }
+        }
+
+        #pragma omp parallel for schedule(dynamic, 1)
+        for (int tile_id = 0; tile_id < ntiles; ++tile_id) {
+            const auto& bin = tile_bins[tile_id];
+            if (bin.empty()) continue;
+            int tx = tile_id % tx_count;
+            int ty = tile_id / tx_count;
+            int x0 = tx * TILE, y0 = ty * TILE;
+            int x1 = std::min(w, x0 + TILE) - 1;
+            int y1 = std::min(h, y0 + TILE) - 1;
+
+            for (int bti : bin) {
+                const auto& st = *batch_tris[bti];
+                int rx0 = std::max(x0, st.min_x), rx1 = std::min(x1, st.max_x);
+                int ry0 = std::max(y0, st.min_y), ry1 = std::min(y1, st.max_y);
+                float inv_a = 1.0f / st.area;
+
+                for (int py = ry0; py <= ry1; ++py) {
+                    float cy = py + 0.5f;
+                    for (int px = rx0; px <= rx1; ++px) {
+                        float cx = px + 0.5f;
+                        float w0 = ((st.sx[1] - cx) * (st.sy[2] - cy) - (st.sy[1] - cy) * (st.sx[2] - cx)) * inv_a;
+                        float w1 = ((st.sx[2] - cx) * (st.sy[0] - cy) - (st.sy[2] - cy) * (st.sx[0] - cx)) * inv_a;
+                        float w2 = 1.0f - w0 - w1;
+                        if (w0 < -1e-4f || w1 < -1e-4f || w2 < -1e-4f) continue;
+
+                        float iz = w0 * st.inv_z[0] + w1 * st.inv_z[1] + w2 * st.inv_z[2];
+                        if (iz <= 1e-6f) continue;
+                        float z_cam = 1.0f / iz;
+                        size_t pidx = static_cast<size_t>(py) * w + px;
+                        if (z_cam < gb.z_cam[pidx]) {
+                            float bw0 = (w0 * st.inv_z[0]) * z_cam;
+                            float bw1 = (w1 * st.inv_z[1]) * z_cam;
+                            float bw2 = 1.0f - bw0 - bw1;
+                            gb.z_cam[pidx] = z_cam;
+                            gb.obj_idx[pidx] = st.oid;
+                            gb.world_pos[pidx] = st.wp[0] * bw0 + st.wp[1] * bw1 + st.wp[2] * bw2;
+                            gb.local_pos[pidx] = st.lp[0] * bw0 + st.lp[1] * bw1 + st.lp[2] * bw2;
+                            gb.uv[pidx] = {st.uv[0].x * bw0 + st.uv[1].x * bw1 + st.uv[2].x * bw2,
+                                           st.uv[0].y * bw0 + st.uv[1].y * bw1 + st.uv[2].y * bw2};
+                            out_gnorm[pidx] = normalize(st.wn[0] * bw0 + st.wn[1] * bw1 + st.wn[2] * bw2);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Build shadow map for pure Raster mode
+    raster_detail::ShadowMap sm;
+    if (cfg.engine == RenderEngine::Raster) {
+        raster_detail::build_directional_shadow_map(sc, sl, items, sm);
+    }
+
+    // Analytical floor fill + Tiled shading pass (using ComputeBackend tile dispatch!)
+    bool is_hybrid = (cfg.engine == RenderEngine::Hybrid);
+    int ssao_radius = 4;
+    static const int SSAO_OFF[6][2] = {{3, 1}, {-3, -1}, {1, -3}, {-1, 3}, {4, -2}, {-4, 2}};
+
+    ComputeBackend::dispatch_2d_tiles(w, h, TILE, [&](int tx0, int ty0, int tx1, int ty1) {
+        Rng rng(static_cast<uint64_t>(ty0 * 977 + tx0 + 13) * 2654435761ULL, static_cast<uint64_t>(std::max(1, cfg.samples)));
+        for (int py = ty0; py < ty1; ++py) {
+            for (int px = tx0; px < tx1; ++px) {
+                size_t pidx = static_cast<size_t>(py) * w + px;
+                float su = (px + 0.5f) / static_cast<float>(w);
+                float sv = 1.0f - (py + 0.5f) / static_cast<float>(h);
+                Ray r = sl.cam.get_ray(su, sv);
+
+                int oid = gb.obj_idx[pidx];
+                float floor_t = 1e20f;
+                bool hit_floor = false;
+                if (oid < 0 && sc.show_floor && std::fabs(r.dir.y) > 1e-6f) {
+                    float t = (sc.floor_y - r.origin.y) / r.dir.y;
+                    if (t > 1e-3f && t < 600.0f) {
+                        floor_t = t;
+                        hit_floor = true;
+                        oid = -2;
+                    }
+                }
+
+                float closest_t = (oid >= 0) ? length(gb.world_pos[pidx] - r.origin) : (hit_floor ? floor_t : 160.0f);
+                Vec3 p_glow = trace_particles_glow(sl, r, closest_t);
+                Vec3 vol_inscatter{0, 0, 0};
+                float vol_trans = 1.0f;
+                if (sc.fog.enabled || (sc.fluid.enabled && !sl.cur_fluid.density.empty())) {
+                    accumulate_volumetric_fog(sc, sl, r, closest_t, rng, vol_inscatter, vol_trans, is_hybrid);
+                }
+
+                Vec3 pixel_col(0, 0, 0);
+                if (oid == -1) {
+                    Vec3 env = evaluate_scene_env(sc, r.dir);
+                    pixel_col = p_glow + vol_inscatter + env * vol_trans;
+                    out_gnorm[pidx] = -r.dir;
+                    out_gdepth[pidx] = 500.0f;
+                    out_galb[pidx] = clamp01(env);
+                } else if (oid == -2) {
+                    Vec3 p = r.origin + r.dir * floor_t;
+                    Vec3 n(0, 1, 0);
+                    Vec3 ext = sc.scene_bounds.extent();
+                    float grid_step = std::max(4.0f, std::round(std::max(ext.x, ext.z) / 8.0f));
+                    float gx = std::fabs(std::fmod(std::fabs(p.x) + grid_step * 0.5f, grid_step) - grid_step * 0.5f);
+                    float gz = std::fabs(std::fmod(std::fabs(p.z) + grid_step * 0.5f, grid_step) - grid_step * 0.5f);
+                    float dist_fade = std::exp(-length(Vec3(p.x, 0, p.z)) / std::max(25.0f, grid_step * 18.0f));
+                    bool on_line = (gx < grid_step * 0.02f || gz < grid_step * 0.02f);
+                    Vec3 floor_alb = on_line ? (sc.floor_color * 1.65f + Vec3(0.05f, 0.06f, 0.08f)) : sc.floor_color;
+                    floor_alb = lerp(sc.floor_color * 0.55f, floor_alb, dist_fade);
+
+                    Vec3 surf_rad(0, 0, 0);
+                    if (is_hybrid) {
+                        surf_rad = eval_direct_lights(sc, sl, p, n, -r.dir, floor_alb, 0.0f, 0.65f, 0.0f, 0.0f, {0, 0, 0}, true, rng);
+                        surf_rad += evaluate_scene_env(sc, n) * floor_alb * 0.25f;
+                    } else {
+                        float sh = raster_detail::sample_shadow_pcf(sm, p);
+                        Vec3 ldir = -sm.dir;
+                        float ndl = std::max(0.0f, dot(n, ldir));
+                        surf_rad = floor_alb * Vec3(1.0f, 0.94f, 0.85f) * (2.6f * ndl * sh / static_cast<float>(PI));
+                        surf_rad += evaluate_scene_env(sc, n) * floor_alb * 0.35f;
+                    }
+                    pixel_col = p_glow + vol_inscatter + surf_rad * vol_trans;
+                    out_gnorm[pidx] = n;
+                    out_gdepth[pidx] = closest_t;
+                    out_galb[pidx] = floor_alb;
+                } else {
+                    const SceneObject& obj = sc.objects[oid];
+                    const Material& mat = obj.mesh.mat;
+                    Vec3 geom_n = out_gnorm[pidx];
+                    EvaluatedSurface surf = evaluate_material_texture(&sc.tex_cache, mat, gb.local_pos[pidx], gb.uv[pidx], geom_n);
+                    Vec3 p = gb.world_pos[pidx];
+                    Vec3 n = surf.normal;
+                    if (dot(r.dir, n) > 0.0f) n = -n;
+                    Vec3 v = -r.dir;
+
+                    out_gnorm[pidx] = n;
+                    out_gdepth[pidx] = closest_t;
+                    out_galb[pidx] = surf.albedo;
+
+                    if (is_hybrid) {
+                        SceneHit sh;
+                        sh.hit = true;
+                        sh.t = closest_t;
+                        sh.obj_idx = oid;
+                        sh.world_point = p;
+                        sh.local_point = gb.local_pos[pidx];
+                        sh.world_normal = geom_n;
+                        sh.uv = gb.uv[pidx];
+                        int hy_bounces = std::clamp(cfg.max_bounces, 2, 4);
+                        Vec3 surf_rad = shade_scene_surface_path(r, sh, sc, sl, hy_bounces, rng, false);
+                        pixel_col = p_glow + vol_inscatter + surf_rad * vol_trans;
+                    } else {
+                        // Fast EEVEE-style PBR Raster Shading + 6-tap SSAO + PCF Shadow Map + IBL
+                        float cz = gb.z_cam[pidx];
+                        float occ = 0.0f;
+                        int taps = 0;
+                        float dz_thresh = std::max(0.5f, cz * 0.08f);
+                        for (int ti = 0; ti < 6; ++ti) {
+                            int nx = std::clamp(px + SSAO_OFF[ti][0], 0, w - 1);
+                            int ny = std::clamp(py + SSAO_OFF[ti][1], 0, h - 1);
+                            float nz = gb.z_cam[static_cast<size_t>(ny) * w + nx];
+                            float diff_z = cz - nz;
+                            if (diff_z > 0.02f && diff_z < dz_thresh) occ += 1.0f;
+                            taps++;
+                        }
+                        float ssao = std::clamp(1.0f - (occ / std::max(1, taps)) * 0.55f, 0.38f, 1.0f);
+                        (void)ssao_radius;
+
+                        Vec3 surf_rad(0, 0, 0);
+                        if (sl.cur_emission[oid] > 0.0f) {
+                            surf_rad += mat.emission * sl.cur_emission[oid];
+                        }
+                        float rough = std::clamp(surf.roughness, 0.04f, 1.0f);
+                        float alpha = rough * rough;
+                        Vec3 f0 = lerp(Vec3(0.04f, 0.04f, 0.04f), surf.albedo, mat.metallic);
+                        Vec3 F_view = fresnel_schlick(std::max(0.0f, dot(n, v)), f0);
+
+                        float sh = raster_detail::sample_shadow_pcf(sm, p);
+                        if (sc.lights.empty()) {
+                            Vec3 ldir = -sm.dir;
+                            float ndl = std::max(0.0f, dot(n, ldir));
+                            if (ndl > 0.0f) {
+                                Vec3 hvec = normalize(v + ldir);
+                                float ndv = std::max(1e-4f, dot(n, v));
+                                float ndh = std::max(0.0f, dot(n, hvec));
+                                float hdv = std::max(0.0f, dot(hvec, v));
+                                float D = ggx_d(ndh, alpha);
+                                float k = ((rough + 1.0f) * (rough + 1.0f)) * 0.125f;
+                                float G = smith_g1(ndv, k) * smith_g1(ndl, k);
+                                Vec3 F = fresnel_schlick(hdv, f0);
+                                Vec3 spec = F * (D * G / std::max(1e-4f, 4.0f * ndv * ndl));
+                                Vec3 diff = (Vec3(1, 1, 1) - F) * (1.0f - mat.metallic) * (surf.albedo / static_cast<float>(PI));
+                                surf_rad += (diff + spec) * Vec3(1.0f, 0.94f, 0.85f) * (3.0f * ndl * sh);
+                            }
+                        } else {
+                            bool first_shadow = true;
+                            for (const auto& l : sc.lights) {
+                                if (l.type == LightType::StudioHDRI) continue;
+                                Vec3 ldir{0, 1, 0};
+                                Vec3 rad{0, 0, 0};
+                                if (l.type == LightType::Sun) {
+                                    ldir = normalize(-l.direction);
+                                    rad = l.color * l.intensity;
+                                } else {
+                                    Vec3 to_l = l.position - p;
+                                    float d = length(to_l);
+                                    if (d < 1e-3f) continue;
+                                    ldir = to_l / d;
+                                    rad = l.color * (l.intensity / std::max(1.0f, d * d * 0.0022f));
+                                }
+                                float lvis = first_shadow ? sh : 1.0f;
+                                first_shadow = false;
+                                float ndl = std::max(0.0f, dot(n, ldir));
+                                if (ndl > 0.0f) {
+                                    Vec3 hvec = normalize(v + ldir);
+                                    float ndv = std::max(1e-4f, dot(n, v));
+                                    float ndh = std::max(0.0f, dot(n, hvec));
+                                    float hdv = std::max(0.0f, dot(hvec, v));
+                                    float D = ggx_d(ndh, alpha);
+                                    float k = ((rough + 1.0f) * (rough + 1.0f)) * 0.125f;
+                                    float G = smith_g1(ndv, k) * smith_g1(ndl, k);
+                                    Vec3 F = fresnel_schlick(hdv, f0);
+                                    Vec3 spec = F * (D * G / std::max(1e-4f, 4.0f * ndv * ndl));
+                                    Vec3 diff = (Vec3(1, 1, 1) - F) * (1.0f - mat.metallic) * (surf.albedo / static_cast<float>(PI));
+                                    surf_rad += (diff + spec) * rad * (ndl * lvis);
+                                }
+                            }
+                        }
+
+                        // IBL Diffuse + Glossy Specular Reflection + Transmissive Tint
+                        Vec3 refl_dir = reflect(-v, n);
+                        Vec3 ibl_diff = evaluate_scene_env(sc, n) * (1.0f - mat.metallic) * surf.albedo * 0.45f;
+                        Vec3 ibl_spec = evaluate_scene_env(sc, refl_dir) * F_view * (1.0f - rough * 0.7f);
+                        if (mat.transmission > 0.05f) {
+                            float eta = 1.0f / std::max(1.01f, mat.ior);
+                            float cos_i = std::clamp(-dot(r.dir, n), 0.0f, 1.0f);
+                            float k_ref = 1.0f - eta * eta * (1.0f - cos_i * cos_i);
+                            Vec3 refr_dir = (k_ref > 0.0f)
+                                ? normalize(r.dir * eta + n * (eta * cos_i - std::sqrt(k_ref)))
+                                : refl_dir;
+                            Vec3 env_refr = evaluate_scene_env(sc, refr_dir);
+                            surf_rad = lerp(surf_rad + (ibl_diff + ibl_spec) * ssao, env_refr * surf.albedo + ibl_spec, mat.transmission * 0.8f);
+                        } else {
+                            surf_rad += (ibl_diff + ibl_spec) * ssao;
+                        }
+                        pixel_col = p_glow + vol_inscatter + surf_rad * vol_trans;
+                    }
+                }
+
+                if (!is_finite(pixel_col)) pixel_col = {0, 0, 0};
+                out_hdr[pidx] = {std::min(pixel_col.x, 16.0f), std::min(pixel_col.y, 16.0f), std::min(pixel_col.z, 16.0f)};
+            }
+        }
+    });
+}
+
+// Temporal Reprojection with 3x3 Neighborhood Variance Clamping (beat animation shimmer/grain)
+inline void apply_temporal_reprojection(TemporalHistory& hist, const Camera& cur_cam,
+                                        std::vector<Vec3>& hdr, const std::vector<float>& cur_depth,
+                                        int w, int h) {
+    size_t npix = static_cast<size_t>(w) * h;
+    if (hdr.size() < npix || cur_depth.size() < npix) return;
+
+    if (hist.valid && hist.width == w && hist.height == h && hist.prev_hdr.size() == npix) {
+        std::vector<Vec3> blended = hdr;
+        #pragma omp parallel for schedule(static)
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                size_t idx = static_cast<size_t>(y) * w + x;
+                float d = cur_depth[idx];
+                if (d >= 490.0f) continue;
+
+                float u = (x + 0.5f) / static_cast<float>(w);
+                float v = 1.0f - (y + 0.5f) / static_cast<float>(h);
+                Ray r = cur_cam.get_ray(u, v);
+                Vec3 wp = r.origin + r.dir * d;
+
+                float pu = 0.0f, pv = 0.0f, pdepth = 0.0f;
+                if (!hist.prev_cam.project_world_to_uv(wp, pu, pv, pdepth)) continue;
+                float pxf = pu * w - 0.5f;
+                float pyf = (1.0f - pv) * h - 0.5f;
+                if (pxf < 0.0f || pyf < 0.0f || pxf >= w - 1 || pyf >= h - 1) continue;
+
+                int x0 = static_cast<int>(pxf), y0 = static_cast<int>(pyf);
+                size_t pi = static_cast<size_t>(y0) * w + x0;
+                float hd = hist.prev_depth[pi];
+                if (std::fabs(hd - pdepth) / std::max(1.0f, pdepth) > 0.18f) continue;
+
+                float wx = pxf - x0, wy = pyf - y0;
+                const Vec3& c00 = hist.prev_hdr[pi];
+                const Vec3& c10 = hist.prev_hdr[pi + 1];
+                const Vec3& c01 = hist.prev_hdr[pi + w];
+                const Vec3& c11 = hist.prev_hdr[pi + w + 1];
+                Vec3 hcol = lerp(lerp(c00, c10, wx), lerp(c01, c11, wx), wy);
+
+                // Clamp history color against 3x3 neighborhood [min..max] to kill ghosting
+                Vec3 cmin = hdr[idx], cmax = hdr[idx];
+                for (int dy = -1; dy <= 1; ++dy) {
+                    int ny = std::clamp(y + dy, 0, h - 1);
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        int nx = std::clamp(x + dx, 0, w - 1);
+                        const Vec3& nc = hdr[static_cast<size_t>(ny) * w + nx];
+                        cmin = vmin(cmin, nc);
+                        cmax = vmax(cmax, nc);
+                    }
+                }
+                Vec3 clamped_h{
+                    std::clamp(hcol.x, cmin.x, cmax.x),
+                    std::clamp(hcol.y, cmin.y, cmax.y),
+                    std::clamp(hcol.z, cmin.z, cmax.z)
+                };
+                blended[idx] = lerp(hdr[idx], clamped_h, 0.35f);
+            }
+        }
+        hdr.swap(blended);
+    }
+
+    hist.width = w;
+    hist.height = h;
+    hist.prev_cam = cur_cam;
+    hist.prev_hdr = hdr;
+    hist.prev_depth = cur_depth;
+    hist.valid = true;
+}
+
+inline std::vector<uint8_t> render_scene_slices_rgb(const Scene& sc, const std::vector<SceneSlice>& slices,
+                                                    const RenderSettings& cfg,
+                                                    TemporalHistory* history = nullptr,
+                                                    RenderStats* stats = nullptr) {
+    int dw = cfg.width, dh = cfg.height;
+    int rw = (cfg.upscale_2x && dw >= 32) ? std::max(16, dw / 2) : dw;
+    int rh = (cfg.upscale_2x && dh >= 32) ? std::max(16, dh / 2) : dh;
+    size_t npix = static_cast<size_t>(rw) * rh;
     std::vector<Vec3> hdr(npix, Vec3(0, 0, 0));
     std::vector<Vec3> g_norm(npix, Vec3(0, 1, 0));
     std::vector<float> g_depth(npix, 500.0f);
     std::vector<Vec3> g_alb(npix, Vec3(0, 0, 0));
-    size_t nslices = std::max<size_t>(1, slices.size());
 
-    #pragma omp parallel for schedule(dynamic, 4)
-    for (int y = 0; y < h; ++y) {
-        Rng rng(static_cast<uint64_t>(y + 1) * 7919ULL + 104729ULL, static_cast<uint64_t>(cfg.samples));
-        for (int x = 0; x < w; ++x) {
-            Vec3 acc(0, 0, 0);
-            PrimaryGuide g{};
-            for (int s = 0; s < cfg.samples; ++s) {
-                const SceneSlice& sl = slices[(nslices == 1) ? 0 : (static_cast<size_t>(rng.next_u32()) % nslices)];
-                float u = (x + rng.next_f32()) / static_cast<float>(w);
-                float v = 1.0f - (y + rng.next_f32()) / static_cast<float>(h);
-                Ray r = sl.cam.get_ray(u, v, rng);
-                Vec3 sample = trace_scene_path(r, sc, sl, cfg.max_bounces, rng, s == 0 ? &g : nullptr);
-                if (is_finite(sample)) {
-                    acc.x += std::min(sample.x, 16.0f);
-                    acc.y += std::min(sample.y, 16.0f);
-                    acc.z += std::min(sample.z, 16.0f);
+    if (cfg.engine == RenderEngine::Raster || cfg.engine == RenderEngine::Hybrid) {
+        const SceneSlice& mid_sl = slices[slices.size() / 2];
+        render_scene_raster_or_hybrid(sc, mid_sl, cfg, rw, rh, hdr, g_norm, g_depth, g_alb, stats);
+    } else {
+        size_t nslices = std::max<size_t>(1, slices.size());
+        #pragma omp parallel for schedule(dynamic, 4)
+        for (int y = 0; y < rh; ++y) {
+            Rng rng(static_cast<uint64_t>(y + 1) * 7919ULL + 104729ULL, static_cast<uint64_t>(cfg.samples));
+            for (int x = 0; x < rw; ++x) {
+                Vec3 acc(0, 0, 0);
+                PrimaryGuide g{};
+                for (int s = 0; s < cfg.samples; ++s) {
+                    const SceneSlice& sl = slices[(nslices == 1) ? 0 : (static_cast<size_t>(rng.next_u32()) % nslices)];
+                    float u = (x + rng.next_f32()) / static_cast<float>(rw);
+                    float v = 1.0f - (y + rng.next_f32()) / static_cast<float>(rh);
+                    Ray r = sl.cam.get_ray(u, v, rng);
+                    Vec3 sample = trace_scene_path(r, sc, sl, cfg.max_bounces, rng, s == 0 ? &g : nullptr);
+                    if (is_finite(sample)) {
+                        acc.x += std::min(sample.x, 16.0f);
+                        acc.y += std::min(sample.y, 16.0f);
+                        acc.z += std::min(sample.z, 16.0f);
+                    }
                 }
+                size_t idx = static_cast<size_t>(y) * rw + x;
+                hdr[idx] = acc / static_cast<float>(cfg.samples);
+                g_norm[idx] = g.normal;
+                g_depth[idx] = g.depth;
+                g_alb[idx] = g.albedo;
             }
-            size_t idx = static_cast<size_t>(y) * w + x;
-            hdr[idx] = acc / static_cast<float>(cfg.samples);
-            g_norm[idx] = g.normal;
-            g_depth[idx] = g.depth;
-            g_alb[idx] = g.albedo;
         }
     }
 
-    if (cfg.denoise) {
-        atrous_denoise_hdr(hdr, g_norm, g_depth, g_alb, w, h, 3);
+    if (cfg.denoise && cfg.engine != RenderEngine::Raster) {
+        atrous_denoise_hdr(hdr, g_norm, g_depth, g_alb, rw, rh, 3);
+    }
+    if (history && cfg.temporal_ema) {
+        apply_temporal_reprojection(*history, slices[slices.size() / 2].cam, hdr, g_depth, rw, rh);
+    }
+    std::vector<Vec3>().swap(g_norm);
+    std::vector<float>().swap(g_depth);
+    std::vector<Vec3>().swap(g_alb);
+    if (rw != dw || rh != dh) {
+        hdr = upscale_hdr_2x(hdr, rw, rh, dw, dh);
     }
 
-    std::vector<uint8_t> rgb(npix * 3);
-    for (size_t i = 0; i < npix; ++i) {
-        Vec3 mapped = aces_filmic(hdr[i] * cfg.exposure);
-        rgb[i * 3 + 0] = static_cast<uint8_t>(std::round(linear_to_srgb(mapped.x) * 255.0f));
-        rgb[i * 3 + 1] = static_cast<uint8_t>(std::round(linear_to_srgb(mapped.y) * 255.0f));
-        rgb[i * 3 + 2] = static_cast<uint8_t>(std::round(linear_to_srgb(mapped.z) * 255.0f));
-    }
-    return rgb;
+    CompositorSettings cs;
+    cs.exposure = cfg.exposure;
+    cs.bloom_strength = cfg.bloom_strength;
+    cs.vignette_strength = cfg.vignette_strength;
+    cs.fxaa = cfg.fxaa;
+    cs.cinema_bars = cfg.cinema_bars;
+    return apply_aces_and_compositor(hdr, dw, dh, cs);
 }
 
-// Backward-compatible single-slice wrapper
-inline std::vector<uint8_t> render_scene_rgb(const Scene& sc, const Camera& cam, const RenderSettings& cfg) {
+inline std::vector<uint8_t> render_scene_rgb(const Scene& sc, const Camera& cam, const RenderSettings& cfg,
+                                             TemporalHistory* history = nullptr, RenderStats* stats = nullptr) {
     std::vector<SceneSlice> slices;
     slices.push_back(capture_scene_slice(sc, cam));
-    return render_scene_slices_rgb(sc, slices, cfg);
+    return render_scene_slices_rgb(sc, slices, cfg, history, stats);
 }
 
-// Render scene with optional motion-blur shutter window [shutter_open .. shutter_close]
 inline std::vector<uint8_t> render_scene_cinema_rgb(Scene& sc, float center_time, const RenderSettings& cfg,
                                                     float override_aperture = -1.0f, float override_focus = -1.0f,
-                                                    float override_shutter_span = -1.0f) {
+                                                    float override_shutter_span = -1.0f,
+                                                    TemporalHistory* history = nullptr, RenderStats* stats = nullptr) {
     float aspect = static_cast<float>(cfg.width) / static_cast<float>(cfg.height);
     float s_open = sc.camera.shutter_open;
     float s_close = sc.camera.shutter_close;
@@ -598,7 +1423,7 @@ inline std::vector<uint8_t> render_scene_cinema_rgb(Scene& sc, float center_time
         s_close = 0.5f * override_shutter_span;
     }
     float span = std::fabs(s_close - s_open);
-    bool has_mb = (span > 1e-4f) && (cfg.samples >= 3);
+    bool has_mb = (span > 1e-4f) && (cfg.samples >= 3) && (cfg.engine == RenderEngine::PathTrace);
     int num_slices = has_mb ? std::min(5, std::max(3, cfg.samples / 2)) : 1;
 
     std::vector<SceneSlice> slices;
@@ -617,7 +1442,7 @@ inline std::vector<uint8_t> render_scene_cinema_rgb(Scene& sc, float center_time
         }
         sc.evaluate_at_time(center_time);
     }
-    return render_scene_slices_rgb(sc, slices, cfg);
+    return render_scene_slices_rgb(sc, slices, cfg, history, stats);
 }
 
 inline bool render_scene_preview_grid(const Scene& sc, const std::string& out_path,
@@ -633,7 +1458,12 @@ inline bool render_scene_preview_grid(const Scene& sc, const std::string& out_pa
         {"TOP",       ctr + Vec3(0, dist * 1.15f, diag * 0.06f),           {0, 0, -1}},
         {"ISOMETRIC", ctr + Vec3(dist * 0.72f, dist * 0.56f, dist * 0.72f), {0, 1, 0}}
     };
-    RenderSettings cfg{tile_w, tile_h, samples, bounces, false, true, 1.0f};
+    RenderSettings cfg;
+    cfg.width = tile_w;
+    cfg.height = tile_h;
+    cfg.samples = samples;
+    cfg.max_bounces = bounces;
+    cfg.denoise = true;
     int full_w = tile_w * 2, full_h = tile_h * 2;
     std::vector<uint8_t> canvas(static_cast<size_t>(full_w) * full_h * 3, 20);
     for (int v = 0; v < 4; ++v) {
@@ -652,13 +1482,14 @@ inline bool render_scene_preview_grid(const Scene& sc, const std::string& out_pa
     return write_png(out_path, full_w, full_h, 3, canvas.data());
 }
 
-// Render real keyframe/physics/VFX animated scene to H.264 MP4 (-crf 17, optional AAC audio mux via execvp)
+// Render real keyframe/physics/fluid/LBS animated scene to H.264 MP4 (-crf 17, optional AAC audio mux via execvp)
 inline bool render_scene_video_mp4(Scene& sc, const std::string& out_path,
                                    int width = 640, int height = 360, int frames = 48,
                                    int fps = 24, int samples = 4, int bounces = 4,
                                    const std::string& audio_path = "",
                                    float override_aperture = -1.0f, float override_focus = -1.0f,
-                                   float override_shutter_span = -1.0f) {
+                                   float override_shutter_span = -1.0f,
+                                   const RenderSettings* opt_cfg = nullptr) {
     int pipe_fd[2];
     if (pipe(pipe_fd) != 0) return false;
     pid_t pid = fork();
@@ -714,12 +1545,17 @@ inline bool render_scene_video_mp4(Scene& sc, const std::string& out_path,
     }
 
     close(pipe_fd[0]);
-    RenderSettings cfg{width, height, samples, bounces, false, true, 1.0f};
+    RenderSettings cfg = opt_cfg ? *opt_cfg : RenderSettings{};
+    cfg.width = width;
+    cfg.height = height;
+    cfg.samples = samples;
+    cfg.max_bounces = bounces;
+    TemporalHistory hist;
     bool write_ok = true;
 
     for (int f = 0; f < frames; ++f) {
         float t = (frames <= 1) ? 0.0f : (sc.duration_sec * static_cast<float>(f) / static_cast<float>(frames - 1));
-        auto rgb = render_scene_cinema_rgb(sc, t, cfg, override_aperture, override_focus, override_shutter_span);
+        auto rgb = render_scene_cinema_rgb(sc, t, cfg, override_aperture, override_focus, override_shutter_span, &hist);
         size_t total = rgb.size();
         size_t sent = 0;
         while (sent < total) {

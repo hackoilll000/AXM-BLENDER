@@ -3,6 +3,7 @@
 
 #include "bvh.hpp"
 #include "png_writer.hpp"
+#include "compositor.hpp"
 #include <vector>
 #include <string>
 #include <cmath>
@@ -21,6 +22,13 @@ namespace axm {
 
 struct Camera {
     Vec3 origin{0, 2, 5};
+    Vec3 fwd{0, 0, -1};
+    Vec3 right{1, 0, 0};
+    Vec3 cam_up{0, 1, 0};
+    float fov_deg = 38.0f;
+    float aspect = 1.333333f;
+    float tan_x = 0.45f;
+    float tan_y = 0.34f;
     Vec3 lower_left;
     Vec3 horizontal;
     Vec3 vertical;
@@ -28,24 +36,48 @@ struct Camera {
     Vec3 lens_v{0, 1, 0};
     float lens_radius = 0.0f;
 
-    void look_at(const Vec3& eye, const Vec3& target, const Vec3& up, float fov_deg, float aspect,
+    void look_at(const Vec3& eye, const Vec3& target, const Vec3& up, float fov_deg_in, float aspect_in,
                  float aperture = 0.0f, float focus_dist = -1.0f) {
         origin = eye;
+        fov_deg = fov_deg_in;
+        aspect = std::max(0.1f, aspect_in);
         float dist = (focus_dist > 0.05f) ? focus_dist : std::max(0.1f, length(eye - target));
         lens_radius = std::max(0.0f, aperture) * 0.5f;
 
         float theta = fov_deg * static_cast<float>(PI / 180.0);
         float h = std::tan(theta * 0.5f);
+        tan_y = h;
+        tan_x = aspect * h;
         float vh = 2.0f * h * dist;
         float vw = aspect * vh;
         Vec3 w = normalize(eye - target);
         Vec3 u = normalize(cross(up, w));
         Vec3 v = cross(w, u);
+        fwd = -w;
+        right = u;
+        cam_up = v;
         lens_u = u;
         lens_v = v;
         horizontal = u * vw;
         vertical = v * vh;
         lower_left = origin - horizontal * 0.5f - vertical * 0.5f - w * dist;
+    }
+
+    Frustum get_frustum(float znear = 0.05f, float zfar = 5000.0f) const {
+        return Frustum::build(origin, fwd, right, cam_up, fov_deg, aspect, znear, zfar);
+    }
+
+    // Project a 3D world point onto normalized UV [0..1] in camera image plane (returns false if behind camera)
+    bool project_world_to_uv(const Vec3& p, float& out_u, float& out_v, float& out_depth) const {
+        Vec3 rel = p - origin;
+        float z = dot(rel, fwd);
+        if (z <= 1e-4f) return false;
+        float x = dot(rel, right);
+        float y = dot(rel, cam_up);
+        out_u = 0.5f + (x / (z * tan_x)) * 0.5f;
+        out_v = 0.5f + (y / (z * tan_y)) * 0.5f;
+        out_depth = z;
+        return true;
     }
 
     Ray get_ray(float s, float t) const {
@@ -83,6 +115,8 @@ inline float hg_phase(float cos_theta, float g) {
     return (1.0f - g2) / (4.0f * static_cast<float>(PI) * std::pow(denom, 1.5f));
 }
 
+enum class RenderEngine { PathTrace, Hybrid, Raster };
+
 struct RenderSettings {
     int width = 512;
     int height = 384;
@@ -91,6 +125,13 @@ struct RenderSettings {
     bool wireframe = false;
     bool denoise = true;
     float exposure = 1.0f;
+    RenderEngine engine = RenderEngine::PathTrace;
+    bool upscale_2x = false;
+    float bloom_strength = 0.25f;
+    float vignette_strength = 0.20f;
+    bool fxaa = true;
+    bool cinema_bars = false;
+    bool temporal_ema = true;
 };
 
 // ACES Filmic Tone Mapping (Krzysztof Narkowicz fit)
@@ -398,18 +439,20 @@ inline void atrous_denoise_hdr(std::vector<Vec3>& img,
 // Render a single view into RGB8 vector
 inline std::vector<uint8_t> render_view_rgb(const BVH& bvh, const Material& mat, const Camera& cam,
                                             const RenderSettings& cfg) {
-    int w = cfg.width, h = cfg.height;
-    std::vector<Vec3> hdr(static_cast<size_t>(w) * h, Vec3(0, 0, 0));
+    int dw = cfg.width, dh = cfg.height;
+    int rw = (cfg.upscale_2x && dw >= 32) ? std::max(16, dw / 2) : dw;
+    int rh = (cfg.upscale_2x && dh >= 32) ? std::max(16, dh / 2) : dh;
+    std::vector<Vec3> hdr(static_cast<size_t>(rw) * rh, Vec3(0, 0, 0));
     float floor_y = bvh.mesh->bounds.bmin.y;
 
     #pragma omp parallel for schedule(dynamic, 4)
-    for (int y = 0; y < h; ++y) {
+    for (int y = 0; y < rh; ++y) {
         Rng rng(static_cast<uint64_t>(y + 1) * 7919ULL + 104729ULL, static_cast<uint64_t>(cfg.samples));
-        for (int x = 0; x < w; ++x) {
+        for (int x = 0; x < rw; ++x) {
             Vec3 acc(0, 0, 0);
             for (int s = 0; s < cfg.samples; ++s) {
-                float u = (x + rng.next_f32()) / static_cast<float>(w);
-                float v = 1.0f - (y + rng.next_f32()) / static_cast<float>(h);
+                float u = (x + rng.next_f32()) / static_cast<float>(rw);
+                float v = 1.0f - (y + rng.next_f32()) / static_cast<float>(rh);
                 Ray r = cam.get_ray(u, v, rng);
                 Vec3 sample = trace_path(r, bvh, mat, floor_y, cfg.max_bounces, cfg.wireframe, rng);
                 if (is_finite(sample)) {
@@ -419,20 +462,22 @@ inline std::vector<uint8_t> render_view_rgb(const BVH& bvh, const Material& mat,
                     acc.z += std::min(sample.z, 12.0f);
                 }
             }
-            hdr[static_cast<size_t>(y) * w + x] = acc / static_cast<float>(cfg.samples);
+            hdr[static_cast<size_t>(y) * rw + x] = acc / static_cast<float>(cfg.samples);
         }
     }
 
-    if (cfg.denoise) denoise_hdr(hdr, w, h);
-
-    std::vector<uint8_t> rgb(static_cast<size_t>(w) * h * 3);
-    for (size_t i = 0; i < hdr.size(); ++i) {
-        Vec3 mapped = aces_filmic(hdr[i] * cfg.exposure);
-        rgb[i * 3 + 0] = static_cast<uint8_t>(std::round(linear_to_srgb(mapped.x) * 255.0f));
-        rgb[i * 3 + 1] = static_cast<uint8_t>(std::round(linear_to_srgb(mapped.y) * 255.0f));
-        rgb[i * 3 + 2] = static_cast<uint8_t>(std::round(linear_to_srgb(mapped.z) * 255.0f));
+    if (cfg.denoise) denoise_hdr(hdr, rw, rh);
+    if (rw != dw || rh != dh) {
+        hdr = upscale_hdr_2x(hdr, rw, rh, dw, dh);
     }
-    return rgb;
+
+    CompositorSettings cs;
+    cs.exposure = cfg.exposure;
+    cs.bloom_strength = cfg.bloom_strength;
+    cs.vignette_strength = cfg.vignette_strength;
+    cs.fxaa = cfg.fxaa;
+    cs.cinema_bars = cfg.cinema_bars;
+    return apply_aces_and_compositor(hdr, dw, dh, cs);
 }
 
 // =====================================================================
@@ -643,7 +688,7 @@ inline bool render_thumbnail_png(const Mesh& m, const std::string& out_path,
 // Render real orbiting animation video via ffmpeg rawvideo pipe (no shell invocation!)
 inline bool render_video_mp4(const Mesh& m, const std::string& out_path,
                              int width = 640, int height = 360, int frames = 60,
-                             int fps = 30, int samples = 4) {
+                             int fps = 30, int samples = 4, const RenderSettings* opt_cfg = nullptr) {
     BVH bvh;
     bvh.build(m);
 
@@ -681,7 +726,7 @@ inline bool render_video_mp4(const Mesh& m, const std::string& out_path,
             const_cast<char*>("-c:v"), const_cast<char*>("libx264"),
             const_cast<char*>("-pix_fmt"), const_cast<char*>("yuv420p"),
             const_cast<char*>("-preset"), const_cast<char*>("fast"),
-            const_cast<char*>("-crf"), const_cast<char*>("20"),
+            const_cast<char*>("-crf"), const_cast<char*>("18"),
             const_cast<char*>("-movflags"), const_cast<char*>("+faststart"),
             const_cast<char*>(out_path.c_str()),
             nullptr
@@ -697,12 +742,12 @@ inline bool render_video_mp4(const Mesh& m, const std::string& out_path,
     float dist = diag * 1.65f;
     float aspect = static_cast<float>(width) / static_cast<float>(height);
 
-    RenderSettings cfg;
+    RenderSettings cfg = opt_cfg ? *opt_cfg : RenderSettings{};
     cfg.width = width;
     cfg.height = height;
     cfg.samples = samples;
-    cfg.max_bounces = 3;
-    cfg.denoise = true;
+    if (cfg.max_bounces <= 0) cfg.max_bounces = 3;
+    cfg.denoise = opt_cfg ? opt_cfg->denoise : true;
 
     bool write_ok = true;
     for (int f = 0; f < frames; ++f) {

@@ -1,11 +1,11 @@
-# AXM-BLENDER Studio & Native CAD Engine v4.0
+# AXM-BLENDER Studio & Native CAD Engine v6.0
 
-![AXM-BLENDER Banner](https://img.shields.io/badge/AXM--BLENDER-v4.0-orange?style=for-the-badge&logo=blender)
+![AXM-BLENDER Banner](https://img.shields.io/badge/AXM--BLENDER-v6.0-orange?style=for-the-badge&logo=blender)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.0%2B-blue?logo=typescript)](https://www.typescriptlang.org/)
 [![Vite](https://img.shields.io/badge/Vite-8.3-purple?logo=vite)](https://vitejs.dev/)
 
-**AXM-BLENDER v4.0 ("Hollywood VFX, Physics & Full 3D Studio Engine")** is a zero-GPU native 3D CAD, deterministic rigid-body/cloth/particle physics, Voronoi fracture, 2-bone IK animation, volumetric/DoF/SSS path-tracing, 3D model importing, 2D+3D thumbnail rendering, and 12-tool MCP engine paired with an interactive Three.js sculpting & physics React studio.
+**AXM-BLENDER v6.0 ("Cinema Pro + Hyper-Speed Engine")** is a zero-GPU native 3D CAD, SDF/text/SVG modeling, skeletal LBS & 2-bone IK animation, deterministic rigid-body/cloth/3D-voxel-fluid physics, 10k+ instancing + auto-LOD + frustum-culled rendering (`hybrid` / `raster` / `pathtrace`), 2× CAS upscaling, ACES compositor, AXM-LANG procedural scripting (`--axm-script`), and 13-tool MCP engine paired with an interactive Three.js sculpting & physics React studio.
 
 ---
 
@@ -15,38 +15,40 @@ Measured directly on this machine (`2` vCPU, OpenMP, `g++ -O3 -march=native -fop
 
 | Metric / Workload | Measured Result |
 | :--- | :--- |
-| **Stripped Native Binary (`./axm-blender-cli`)** | **787.4 KiB** (806,328 bytes, `< 1 MB`) |
-| **Cold Start (`--build box --topology`)** | **3.27 ms** min / **3.38 ms** avg (`< 5 ms`) |
-| **Peak Memory (RSS, `--benchmark`)** | **16.19 – 16.50 MB** |
-| **Peak Memory (RSS, 60-frame Cinema MP4 + AAC Audio)** | **20.88 MB** |
-| **1,000 UV Spheres (480,000 triangles)** | **14.01 – 14.14 ms** |
-| **4-Op Pipe DSL (`box \|> bevel \|> shell \|> cut`)** | **1.30 ms** (`V=301`, `F=598`, watertight) |
-| **Voronoi Mesh Fracture (`fracture(6)`)** | **2.56 – 2.59 ms** (all 6 shards watertight, `open_edges=0`) |
-| **60-Frame Physics + PBD Cloth + Particle VFX Sim** | **24.74 – 25.73 ms** |
+| **Stripped Native Binary (`./axm-blender-cli`)** | **1.04 MiB** (1,089,080 bytes) |
+| **Cold Start (`--build box --topology`)** | **4.64 ms** min / **5.45 ms** avg |
+| **1,000 UV Spheres (480,000 triangles)** | **14.10 ms** |
+| **4-Op Pipe DSL (`box \|> bevel \|> shell \|> cut`)** | **1.31 ms** (`V=301`, `F=598`, watertight) |
+| **3D Extruded Text (`make_text_3d("AXM", 2.5, 0.25)`)** | **0.15 ms** (watertight) |
+| **SDF Smooth Union (`sdf_smooth_union`)** | **32.82 ms** |
+| **Voronoi Mesh Fracture (`fracture(6)`)** | **2.70 ms** (all 6 shards watertight, `open_edges=0`) |
+| **60-Frame Physics + PBD Cloth + Particle VFX Sim** | **25.94 ms** |
 | **Half-Edge Manifold & Watertight Validator** | **0.44 ms** (`open=0`, `non_manifold=0`, `euler=2`) |
-| **SAH BVH Build (385 nodes) & 500k Ray Trace** | **0.43 ms** build / **5.18 – 7.99 MRays/s** (`500,000/500,000` hits) |
-| **640×480 8-SPP DoF Path Trace + A-Trous Denoiser** | **1,144.6 – 1,222.8 ms** |
-| **Cinema VFX v4 HD Still (`1280×720`, DoF + Volumetrics + SSS + Cloth + IK)** | **29.2 s** (`57.3 MB` peak RSS) |
-| **Cinema 60-Frame H.264 MP4 + AAC Audio (`640×360`, 30 fps, CRF 17)** | **96.1 s** (**399,674 bytes**, `yuv420p` + `aac`) |
+| **SAH BVH Build (385 nodes) & 500k Ray Trace** | **0.44 ms** build / **7.90 MRays/s** (`500,000/500,000` hits) |
+| **640×480 8-SPP DoF Path Trace + Denoiser** | **1,205.86 ms** |
+| **Hybrid 1080p Frame Render (`--engine hybrid --upscale`)** | **1,205.76 ms** (`1920×1080` w/ Bloom + ACES + FXAA) |
+| **10,000 Instanced Meshes (`--engine raster --upscale`)** | **494.64 – 539.13 ms** (`2,903–2,938` visible, `7,063–7,098` culled, **45.15 MB** peak RSS) |
+| **Cinema 1080p60 Movie Preset (`--preset movie --upscale --cinema-bars`)** | Verified `1920×1080 @ 60 fps` H.264 MP4 via `ffprobe` |
 
 Reproduce `--benchmark` anytime via `./axm-blender-cli --benchmark` or rebuild with `npm run build:native`.
 
 ---
 
-## v4.0 Capabilities
+## v5.0 & v6.0 Capabilities
 
-1. **Deterministic CPU Physics, Voronoi Shatter, Cloth & VFX (`native/physics.hpp`)**:
-   - **Rigid-Body Dynamics:** Gravity, linear/angular inertia, restitution, friction, static (`mass = 0`) vs dynamic (`mass > 0`) sphere/OBB/ground-plane impulse resolution with zero sinking or jitter, automatically baking trajectories into keyframes and emitting `--events-json` impact timestamps.
-   - **Watertight Voronoi Fracture (`fracture(pieces, seed)` & `shatter_on_impact`):** Clips meshes cleanly with ear-clipped cap faces so every shard stays manifold and watertight.
-   - **PBD Cloth & Particle VFX:** Spring-grid cloth solver (`pin_mode`, turbulence wind) and deterministic emissive particle emitters (`SparkFountain`, exhaust, fire, dust).
-2. **Hollywood Cinematography Path Tracer (`native/pathtracer.hpp`, `native/scene_renderer.hpp`, `native/textures.hpp`)**:
-   - Thin-lens Depth of Field (`aperture`, `focus_distance`), lock-free OpenMP motion-blur shutter slicing (`shutter_open`..`shutter_close`), ray-marched volumetric fog & Henyey-Greenstein god-rays (`anisotropy`), subsurface scattering (`subsurface`, `subsurface_color`), and real PNG/JPG/BMP/TGA/HDR textures via `stb_image.h` (`albedo_map`, `normal_map`, `roughness_map`, `hdri_env_map`) with `auto_uv`.
-3. **Zero-Dependency 3D Importers & 2-Bone IK (`native/importers.hpp`, `native/anim.hpp`)**:
-   - Native `.obj`, binary/ASCII `.stl`, and `.glb` importers usable directly in CLI or via `import("path")` in Pipe DSL and `.axmscene` JSON.
-   - Analytical 2-bone IK solver (`ik_chains` with pole vector) plus `ffmpeg` (`libx264 -crf 17 -pix_fmt yuv420p`) MP4 export with optional `--audio <wav|mp3>` (`-c:a aac`) muxing.
-4. **Interactive Three.js Web Studio & 12-Tool MCP Server (`src/`, `mcp/axm_mcp.ts`)**:
-   - Interactive raycast sculpting brushes (`Clay`, `Smooth`, `Grab`, `Inflate`, `Flatten`) with seam-safe adjacency, Undo/Redo stack (`Ctrl+Z`/`Ctrl+Y`), SSS/DoF/Volumetric Fog inspector, 1-click native CPU path trace (`F12`), physics bake + clickable impact timeline, and live `GLTFLoader` animation playback.
-   - 12 verified MCP tools backed by `./axm-blender-cli` (`shell: false`, workspace path confinement inside `outputs/`, `scenes/`, and `assets/`).
+1. **Hyper-Speed Rendering (`--engine hybrid|raster|pathtrace`, `--upscale`, `--preset movie`):**
+   - Tile-parallel EEVEE-style G-Buffer rasterizer (`native/scene_renderer.hpp`) with smooth vertex normals, frustum culling (`Frustum`), 3-level auto-LOD (`native/lod.hpp`), screen-space reflections/shadows, and 10k+ `SceneInstance` rendering under 46 MB RAM.
+   - Contrast-Adaptive 2× Upscaler (`upscale_hdr_2x`), half-res Gaussian Bloom, ACES Filmic tone mapping, vignette, FXAA, and 2.39:1 `--cinema-bars` (`native/compositor.hpp`).
+   - Temporal EMA reprojection (`TemporalHistory`) and `--preset movie` (`1920×1080 @ 60 fps`).
+2. **Skeletal Rigging, 3D Fluid Grid, Text/SVG & SDF Booleans:**
+   - Linear Blend Skinning (`SkeletonConfig`, up to 4 bone weights per vertex) + analytical 2-bone IK (`native/anim.hpp`).
+   - Eulerian 3D Voxel Fluid Fire/Smoke simulator (`FluidEmitterConfig`, trilinear volumetric ray march + blackbody flame emission).
+   - Built-in vector 3D Text (`text("AXM", depth, bevel)`), 2D SVG extrusion (`extrude_svg`), SDF smooth booleans (`sdf_smooth_union`, `sdf_smooth_sub`), and 3D noise displacement (`displace_noise`).
+3. **Unified Scene Exporters & AXM-LANG Scripting (`native/exporters.hpp`, `native/axm_script.hpp`):**
+   - `--export-glb`, `--export-stl`, `--export-obj`, and `--export-kineta` bake multi-object scenes, instances, and materials with `file_size > 0` verification.
+   - Execute procedural `.axm` geometry/scene scripts via `--axm-script <file.axm>` or MCP tool `axm_run_script`.
+4. **Interactive Three.js Web Studio & 13-Tool MCP Server (`src/`, `mcp/axm_mcp.ts`):**
+   - Engine mode switch (`hybrid` / `raster` / `pathtrace`), `2x Upscale`, `1080p60 Movie`, `2.39:1` cinema letterbox, WebGPU compute displacement probe/fallback (`src/utils/webgpuCompute.ts`), sculpt brushes, physics baking, and 13 native MCP tools (`shell: false`).
 
 ---
 
@@ -56,31 +58,20 @@ Reproduce `--benchmark` anytime via `./axm-blender-cli --benchmark` or rebuild w
 # Build the native C++20 engine binary
 npm run build:native
 
-# Run real measured v4.0 benchmarks
+# Run real measured v6.0 benchmarks
 ./axm-blender-cli --benchmark
 
-# Simulate physics, shatter, PBD cloth & 2-bone IK + render 1280x720 cinema PNG & impact events
+# Render 1080p60 cinema movie with hybrid engine, 2x upscaling & 2.39:1 cinema bars
 ./axm-blender-cli \
   --scene scenes/cinema_vfx_v4.axmscene \
   --simulate-physics \
-  --events-json outputs/cinema_events.json \
-  --time 1.28 \
-  --render outputs/cinema_v4.png \
-  --width 1280 --height 720 --samples 12 --bounces 4
+  --preset movie --engine hybrid --upscale --cinema-bars \
+  --frames 60 --render-video outputs/cinema_v6.mp4
 
-# Render 60-frame 30fps H.264 CRF-17 MP4 with optional AAC audio muxing
-./axm-blender-cli \
-  --scene scenes/cinema_vfx_v4.axmscene \
-  --simulate-physics \
-  --render-video outputs/cinema_v4.mp4 \
-  --width 640 --height 360 --frames 60 --fps 30 --samples 4 --bounces 3
+# Execute a procedural .axm script and export verified GLB
+./axm-blender-cli --axm-script path/to/model.axm --topology --export-glb outputs/script.glb
 
-# Import any external GLB/OBJ/STL into Pipe DSL, fracture/cut, validate & export
-./axm-blender-cli \
-  --pipe "import(\"outputs/part.glb\") |> fracture(6, 42)" \
-  --topology --export-glb outputs/shattered.glb
-
-# Start the web studio & 12-tool MCP server
+# Start the web studio & 13-tool MCP server
 npm install
 npm run dev
 ```

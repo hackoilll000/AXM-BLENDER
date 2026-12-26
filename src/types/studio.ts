@@ -2,6 +2,7 @@ export type PrimitiveKind = 'box' | 'sphere' | 'torus' | 'cylinder' | 'cone';
 export type SculptBrushKind = 'clay' | 'smooth' | 'grab' | 'inflate' | 'flatten';
 export type WorkspaceTab = 'viewport' | 'thumbnails' | 'playtest' | 'code';
 export type InteractionMode = 'select' | 'sculpt';
+export type RenderEngineMode = 'hybrid' | 'raster' | 'pathtrace';
 
 export interface StudioObject {
   id: string;

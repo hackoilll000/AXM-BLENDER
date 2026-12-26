@@ -393,11 +393,15 @@ inline bool export_scene_glb_binary(const SceneT& scene, const std::string& path
     bool use_ior = false;
     bool use_clearcoat = false;
 
-    // Build geometry & materials per object
-    std::vector<int> mesh_indices;
-    for (const auto& obj : scene.objects) {
+    // Build geometry & materials per object (tracks glTF mesh slot per SceneObject)
+    std::vector<int> mesh_pos_acc(scene.objects.size(), -1);
+    std::vector<int> gltf_mesh_idx(scene.objects.size(), -1);
+    std::vector<int> valid_obj_indices;
+    for (size_t oi = 0; oi < scene.objects.size(); ++oi) {
+        const auto& obj = scene.objects[oi];
+        if (!obj.visible && scene.instances.empty()) continue;
         ExportBuffer eb = build_render_buffer(obj.mesh);
-        if (eb.indices.empty()) { mesh_indices.push_back(-1); continue; }
+        if (eb.indices.empty()) continue;
         if (obj.mesh.mat.transmission > 0.01f) use_transmission = true;
         if (std::fabs(obj.mesh.mat.ior - 1.5f) > 0.01f || obj.mesh.mat.transmission > 0.01f) use_ior = true;
         if (obj.mesh.mat.clearcoat > 0.01f) use_clearcoat = true;
@@ -410,8 +414,12 @@ inline bool export_scene_glb_binary(const SceneT& scene, const std::string& path
         accs.push_back({bv_p, 5126, eb.positions.size(), "VEC3", true, eb.min_pos, eb.max_pos});
         accs.push_back({bv_n, 5126, eb.normals.size(), "VEC3", false, {}, {}});
         accs.push_back({bv_i, 5125, eb.indices.size(), "SCALAR", false, {}, {}});
-        mesh_indices.push_back(a_p);
+        mesh_pos_acc[oi] = a_p;
+        gltf_mesh_idx[oi] = static_cast<int>(valid_obj_indices.size());
+        valid_obj_indices.push_back(static_cast<int>(oi));
     }
+
+    if (valid_obj_indices.empty()) return false;
 
     // Build glTF 2.0 animation samplers & channels for all animated objects
     struct AnimSampler { int input_acc; int output_acc; };
@@ -487,7 +495,7 @@ inline bool export_scene_glb_binary(const SceneT& scene, const std::string& path
     // Serialize JSON chunk
     std::ostringstream js;
     js << std::fixed << std::setprecision(6);
-    js << "{\"asset\":{\"version\":\"2.0\",\"generator\":\"AXM-BLENDER v3.0 Native Engine\"}";
+    js << "{\"asset\":{\"version\":\"2.0\",\"generator\":\"AXM-BLENDER v6.0 Native Engine\"}";
 
     std::vector<std::string> exts;
     if (use_transmission) exts.push_back("KHR_materials_transmission");
@@ -499,26 +507,33 @@ inline bool export_scene_glb_binary(const SceneT& scene, const std::string& path
         js << "]";
     }
 
-    // Root scene nodes (objects without parent)
+    // Root scene nodes (objects without parent + shared instances)
+    size_t base_node_cnt = scene.objects.size();
     js << ",\"scene\":0,\"scenes\":[{\"name\":\"" << esc_json(scene.name) << "\",\"nodes\":[";
     bool first_root = true;
-    for (size_t i = 0; i < scene.objects.size(); ++i) {
+    for (size_t i = 0; i < base_node_cnt; ++i) {
         if (scene.objects[i].parent_idx < 0) {
             if (!first_root) js << ",";
             js << i;
             first_root = false;
         }
     }
+    for (size_t ii = 0; ii < scene.instances.size(); ++ii) {
+        if (!scene.instances[ii].cur_visible) continue;
+        if (!first_root) js << ",";
+        js << (base_node_cnt + ii);
+        first_root = false;
+    }
     js << "]}]";
 
-    // Nodes with hierarchy & TRS
+    // Nodes with hierarchy & TRS (+ instanced nodes sharing master meshes)
     js << ",\"nodes\":[";
-    for (size_t i = 0; i < scene.objects.size(); ++i) {
+    for (size_t i = 0; i < base_node_cnt; ++i) {
         const auto& o = scene.objects[i];
         Quat q = Quat::from_euler_deg(o.rot_deg);
         if (i) js << ",";
         js << "{\"name\":\"" << esc_json(o.name) << "\"";
-        if (mesh_indices[i] >= 0) js << ",\"mesh\":" << i;
+        if (gltf_mesh_idx[i] >= 0 && o.visible) js << ",\"mesh\":" << gltf_mesh_idx[i];
         js << ",\"translation\":[" << o.pos.x << "," << o.pos.y << "," << o.pos.z << "]";
         js << ",\"rotation\":[" << q.x << "," << q.y << "," << q.z << "," << q.w << "]";
         js << ",\"scale\":[" << o.scale.x << "," << o.scale.y << "," << o.scale.z << "]";
@@ -529,13 +544,26 @@ inline bool export_scene_glb_binary(const SceneT& scene, const std::string& path
         }
         js << "}";
     }
+    for (size_t ii = 0; ii < scene.instances.size(); ++ii) {
+        const auto& inst = scene.instances[ii];
+        Quat q = Quat::from_euler_deg(inst.rot_deg);
+        js << ",{\"name\":\"" << esc_json(inst.name) << "\"";
+        if (inst.master_obj_idx >= 0 && inst.master_obj_idx < static_cast<int>(gltf_mesh_idx.size()) &&
+            gltf_mesh_idx[inst.master_obj_idx] >= 0 && inst.cur_visible) {
+            js << ",\"mesh\":" << gltf_mesh_idx[inst.master_obj_idx];
+        }
+        js << ",\"translation\":[" << inst.pos.x << "," << inst.pos.y << "," << inst.pos.z << "]";
+        js << ",\"rotation\":[" << q.x << "," << q.y << "," << q.z << "," << q.w << "]";
+        js << ",\"scale\":[" << inst.scale.x << "," << inst.scale.y << "," << inst.scale.z << "]}";
+    }
     js << "]";
 
-    // Materials with emissive & KHR PBR extensions
+    // Materials with emissive & KHR PBR extensions (1 per valid mesh)
     js << ",\"materials\":[";
-    for (size_t i = 0; i < scene.objects.size(); ++i) {
-        const auto& mat = scene.objects[i].mesh.mat;
-        if (i) js << ",";
+    for (size_t mi = 0; mi < valid_obj_indices.size(); ++mi) {
+        int oi = valid_obj_indices[mi];
+        const auto& mat = scene.objects[oi].mesh.mat;
+        if (mi) js << ",";
         js << "{\"name\":\"" << esc_json(mat.name) << "\",\"pbrMetallicRoughness\":{"
            << "\"baseColorFactor\":[" << mat.albedo.x << "," << mat.albedo.y << "," << mat.albedo.z << ",1.0],"
            << "\"metallicFactor\":" << std::clamp(mat.metallic, 0.0f, 1.0f) << ","
@@ -568,15 +596,14 @@ inline bool export_scene_glb_binary(const SceneT& scene, const std::string& path
 
     // Meshes
     js << ",\"meshes\":[";
-    for (size_t i = 0; i < scene.objects.size(); ++i) {
-        if (i) js << ",";
-        int a0 = mesh_indices[i];
-        js << "{\"name\":\"" << esc_json(scene.objects[i].name) << "\",\"primitives\":[{";
-        if (a0 >= 0) {
-            js << "\"attributes\":{\"POSITION\":" << a0 << ",\"NORMAL\":" << (a0 + 1)
-               << "},\"indices\":" << (a0 + 2) << ",\"material\":" << i << ",\"mode\":4";
-        }
-        js << "}]}";
+    for (size_t mi = 0; mi < valid_obj_indices.size(); ++mi) {
+        int oi = valid_obj_indices[mi];
+        if (mi) js << ",";
+        int a0 = mesh_pos_acc[oi];
+        js << "{\"name\":\"" << esc_json(scene.objects[oi].name) << "\",\"primitives\":[{"
+           << "\"attributes\":{\"POSITION\":" << a0 << ",\"NORMAL\":" << (a0 + 1)
+           << "},\"indices\":" << (a0 + 2) << ",\"material\":" << mi << ",\"mode\":4"
+           << "}]}";
     }
     js << "]";
 
@@ -636,15 +663,235 @@ inline bool export_scene_glb_binary(const SceneT& scene, const std::string& path
     FILE* fp = std::fopen(path.c_str(), "wb");
     if (!fp) return false;
     uint32_t header[3] = {0x46546C67u, 2u, total_len};
-    std::fwrite(header, 4, 3, fp);
+    bool ok = (std::fwrite(header, 4, 3, fp) == 3);
     uint32_t jhdr[2] = {json_chunk_len, 0x4E4F534Au};
-    std::fwrite(jhdr, 4, 2, fp);
-    std::fwrite(json_str.data(), 1, json_chunk_len, fp);
+    ok = ok && (std::fwrite(jhdr, 4, 2, fp) == 2);
+    ok = ok && (std::fwrite(json_str.data(), 1, json_chunk_len, fp) == json_chunk_len);
     uint32_t bhdr[2] = {static_cast<uint32_t>(bin_chunk_len), 0x004E4942u};
-    std::fwrite(bhdr, 4, 2, fp);
-    if (!bin.empty()) std::fwrite(bin.data(), 1, bin.size(), fp);
-    std::fclose(fp);
-    return true;
+    ok = ok && (std::fwrite(bhdr, 4, 2, fp) == 2);
+    if (!bin.empty()) ok = ok && (std::fwrite(bin.data(), 1, bin.size(), fp) == bin.size());
+    if (std::fclose(fp) != 0) ok = false;
+    return ok;
+}
+
+// 6. Scene-Wide Unified Baked Binary STL Exporter (bakes all visible objects + instances in world space)
+template <typename SceneT>
+inline bool export_scene_stl_binary(const SceneT& scene, const std::string& path) {
+    uint64_t total_tris = 0;
+    for (const auto& o : scene.objects) {
+        if (o.cur_visible) total_tris += o.mesh.tris.size();
+    }
+    for (const auto& inst : scene.instances) {
+        if (!inst.cur_visible) continue;
+        if (inst.master_obj_idx >= 0 && inst.master_obj_idx < static_cast<int>(scene.objects.size())) {
+            total_tris += scene.objects[inst.master_obj_idx].mesh.tris.size();
+        }
+    }
+    if (total_tris == 0) return false;
+
+    FILE* fp = std::fopen(path.c_str(), "wb");
+    if (!fp) return false;
+
+    uint8_t header[80];
+    std::memset(header, 0, sizeof(header));
+    std::snprintf(reinterpret_cast<char*>(header), sizeof(header),
+                  "AXM-BLENDER Scene Binary STL | tris=%llu", static_cast<unsigned long long>(total_tris));
+    bool ok = (std::fwrite(header, 1, 80, fp) == 80);
+
+    uint32_t tri_cnt32 = static_cast<uint32_t>(std::min<uint64_t>(total_tris, 0xFFFFFFFFULL));
+    ok = ok && (std::fwrite(&tri_cnt32, 4, 1, fp) == 1);
+
+    auto write_mesh_xform = [&](const Mesh& m, const Mat4& wm) {
+        for (const auto& t : m.tris) {
+            Vec3 v0 = wm.transform_point(m.verts[t[0]]);
+            Vec3 v1 = wm.transform_point(m.verts[t[1]]);
+            Vec3 v2 = wm.transform_point(m.verts[t[2]]);
+            Vec3 n = normalize(cross(v1 - v0, v2 - v0));
+            float rec[12] = {n.x, n.y, n.z, v0.x, v0.y, v0.z, v1.x, v1.y, v1.z, v2.x, v2.y, v2.z};
+            if (std::fwrite(rec, 4, 12, fp) != 12) ok = false;
+            uint16_t attr = 0;
+            if (std::fwrite(&attr, 2, 1, fp) != 1) ok = false;
+        }
+    };
+
+    for (const auto& o : scene.objects) {
+        if (o.cur_visible && !o.mesh.tris.empty()) write_mesh_xform(o.mesh, o.world_mat);
+    }
+    for (const auto& inst : scene.instances) {
+        if (!inst.cur_visible) continue;
+        if (inst.master_obj_idx >= 0 && inst.master_obj_idx < static_cast<int>(scene.objects.size())) {
+            write_mesh_xform(scene.objects[inst.master_obj_idx].mesh, inst.world_mat);
+        }
+    }
+
+    if (std::fclose(fp) != 0) ok = false;
+    return ok;
+}
+
+// 7. Scene-Wide Unified Wavefront OBJ + Multi-Material MTL Exporter (world-baked)
+template <typename SceneT>
+inline bool export_scene_obj_with_mtl(const SceneT& scene, const std::string& obj_path) {
+    std::string mtl_path = obj_path;
+    size_t dot_pos = mtl_path.find_last_of('.');
+    if (dot_pos != std::string::npos) mtl_path = mtl_path.substr(0, dot_pos) + ".mtl";
+    else mtl_path += ".mtl";
+
+    std::string mtl_name = mtl_path;
+    size_t slash_pos = mtl_name.find_last_of("/\\");
+    if (slash_pos != std::string::npos) mtl_name = mtl_name.substr(slash_pos + 1);
+
+    FILE* mfp = std::fopen(mtl_path.c_str(), "w");
+    if (!mfp) return false;
+    std::fprintf(mfp, "# AXM-BLENDER Scene Multi-Material Library\n");
+    for (size_t i = 0; i < scene.objects.size(); ++i) {
+        const auto& mat = scene.objects[i].mesh.mat;
+        std::fprintf(mfp, "newmtl Mat_%zu\n", i);
+        std::fprintf(mfp, "Kd %.6f %.6f %.6f\n", mat.albedo.x, mat.albedo.y, mat.albedo.z);
+        std::fprintf(mfp, "Ks %.6f %.6f %.6f\n", mat.metallic, mat.metallic, mat.metallic);
+        if (mat.emission_strength > 0.0f) {
+            Vec3 ke = mat.emission * mat.emission_strength;
+            std::fprintf(mfp, "Ke %.6f %.6f %.6f\n", ke.x, ke.y, ke.z);
+        }
+        std::fprintf(mfp, "Ns %.4f\n", std::max(1.0f, (1.0f - mat.roughness) * 200.0f));
+        std::fprintf(mfp, "Pm %.6f\nPr %.6f\nNi %.6f\nd %.6f\n\n",
+                     mat.metallic, mat.roughness, mat.ior, 1.0f - mat.transmission);
+    }
+    if (std::fclose(mfp) != 0) return false;
+
+    FILE* fp = std::fopen(obj_path.c_str(), "w");
+    if (!fp) return false;
+    std::fprintf(fp, "# AXM-BLENDER Scene World-Baked OBJ Export\n");
+    std::fprintf(fp, "mtllib %s\n", mtl_name.c_str());
+
+    uint64_t v_offset = 1;
+    size_t exported_meshes = 0;
+
+    auto write_obj_item = [&](const std::string& obj_name, const Mesh& m,
+                              const Mat4& wm, const Mat4& inv_wm, size_t mat_id) {
+        ExportBuffer buf = build_render_buffer(m);
+        if (buf.indices.empty()) return;
+        exported_meshes++;
+        std::fprintf(fp, "o %s\n", obj_name.c_str());
+        for (const auto& lp : buf.positions) {
+            Vec3 wp = wm.transform_point(lp);
+            std::fprintf(fp, "v %.6f %.6f %.6f\n", wp.x, wp.y, wp.z);
+        }
+        for (const auto& uv : buf.uvs) {
+            std::fprintf(fp, "vt %.6f %.6f\n", uv.x, uv.y);
+        }
+        for (const auto& ln : buf.normals) {
+            Vec3 wn = inv_wm.transform_normal_from_inv(ln);
+            std::fprintf(fp, "vn %.6f %.6f %.6f\n", wn.x, wn.y, wn.z);
+        }
+        std::fprintf(fp, "usemtl Mat_%zu\n", mat_id);
+        for (size_t k = 0; k < buf.indices.size(); k += 3) {
+            uint64_t a = v_offset + buf.indices[k];
+            uint64_t b = v_offset + buf.indices[k + 1];
+            uint64_t c = v_offset + buf.indices[k + 2];
+            std::fprintf(fp, "f %llu/%llu/%llu %llu/%llu/%llu %llu/%llu/%llu\n",
+                         static_cast<unsigned long long>(a), static_cast<unsigned long long>(a), static_cast<unsigned long long>(a),
+                         static_cast<unsigned long long>(b), static_cast<unsigned long long>(b), static_cast<unsigned long long>(b),
+                         static_cast<unsigned long long>(c), static_cast<unsigned long long>(c), static_cast<unsigned long long>(c));
+        }
+        v_offset += buf.positions.size();
+    };
+
+    for (size_t i = 0; i < scene.objects.size(); ++i) {
+        const auto& o = scene.objects[i];
+        if (!o.cur_visible || o.mesh.tris.empty()) continue;
+        write_obj_item(o.name, o.mesh, o.world_mat, o.inv_world_mat, i);
+    }
+    for (size_t ii = 0; ii < scene.instances.size(); ++ii) {
+        const auto& inst = scene.instances[ii];
+        if (!inst.cur_visible) continue;
+        if (inst.master_obj_idx >= 0 && inst.master_obj_idx < static_cast<int>(scene.objects.size())) {
+            const auto& master = scene.objects[inst.master_obj_idx];
+            write_obj_item(inst.name, master.mesh, inst.world_mat, inst.inv_world_mat,
+                           static_cast<size_t>(inst.master_obj_idx));
+        }
+    }
+
+    if (std::fclose(fp) != 0) return false;
+    return exported_meshes > 0;
+}
+
+// 8. Scene-Wide Schema-Valid KINETA v1.0 Exporter
+template <typename SceneT>
+inline bool export_scene_kineta_json(const SceneT& scene, const std::string& path,
+                                     int width = 1280, int height = 720) {
+    if (scene.objects.empty()) return false;
+
+    auto esc_json = [](const std::string& s) -> std::string {
+        std::string out;
+        for (char c : s) {
+            if (c == '"') out += "\\\"";
+            else if (c == '\\') out += "\\\\";
+            else if (c == '\n') out += "\\n";
+            else if (c == '\r') {}
+            else out += c;
+        }
+        return out;
+    };
+
+    std::ostringstream js;
+    js << std::fixed << std::setprecision(5);
+    js << "{\n"
+       << "  \"version\": \"1.0\",\n"
+       << "  \"meta\": {\n"
+       << "    \"generator\": \"AXM-BLENDER v6.0 Native Engine\",\n"
+       << "    \"name\": \"" << esc_json(scene.name) << "\",\n"
+       << "    \"object_count\": " << scene.objects.size() << ",\n"
+       << "    \"instance_count\": " << scene.instances.size() << "\n"
+       << "  },\n"
+       << "  \"canvas\": {\"width\": " << width << ", \"height\": " << height << ", \"fps\": " << scene.fps << "},\n"
+       << "  \"camera\": {\n"
+       << "    \"fov\": " << scene.camera.fov_deg << ",\n"
+       << "    \"position\": [" << scene.camera.eye.x << ", " << scene.camera.eye.y << ", " << scene.camera.eye.z << "],\n"
+       << "    \"target\": [" << scene.camera.target.x << ", " << scene.camera.target.y << ", " << scene.camera.target.z << "]\n"
+       << "  },\n"
+       << "  \"lights\": [\n";
+    for (size_t i = 0; i < scene.lights.size(); ++i) {
+        const auto& l = scene.lights[i];
+        js << "    {\"name\": \"" << esc_json(l.name) << "\", \"color\": [" << l.color.x << ", " << l.color.y << ", " << l.color.z
+           << "], \"intensity\": " << l.intensity << ", \"position\": [" << l.position.x << ", " << l.position.y << ", " << l.position.z << "]}"
+           << (i + 1 < scene.lights.size() ? "," : "") << "\n";
+    }
+    js << "  ],\n"
+       << "  \"scenes\": [{\n"
+       << "    \"name\": \"" << esc_json(scene.name) << "\",\n"
+       << "    \"layers\": [\n";
+    bool first_layer = true;
+    for (size_t i = 0; i < scene.objects.size(); ++i) {
+        const auto& o = scene.objects[i];
+        Vec3 ext = o.world_bounds.extent();
+        if (!first_layer) js << ",\n";
+        first_layer = false;
+        js << "      {\n"
+           << "        \"id\": \"obj_" << i << "\",\n"
+           << "        \"type\": \"3d_mesh\",\n"
+           << "        \"name\": \"" << esc_json(o.name) << "\",\n"
+           << "        \"visible\": " << (o.cur_visible ? "true" : "false") << ",\n"
+           << "        \"vert_count\": " << o.topo.vert_count << ",\n"
+           << "        \"tri_count\": " << o.topo.tri_count << ",\n"
+           << "        \"is_watertight\": " << (o.topo.is_watertight ? "true" : "false") << ",\n"
+           << "        \"bounds\": {\"min\": [" << o.world_bounds.bmin.x << ", " << o.world_bounds.bmin.y << ", " << o.world_bounds.bmin.z
+           << "], \"max\": [" << o.world_bounds.bmax.x << ", " << o.world_bounds.bmax.y << ", " << o.world_bounds.bmax.z
+           << "], \"size\": [" << ext.x << ", " << ext.y << ", " << ext.z << "]},\n"
+           << "        \"material\": {\"albedo\": [" << o.mesh.mat.albedo.x << ", " << o.mesh.mat.albedo.y << ", " << o.mesh.mat.albedo.z
+           << "], \"metallic\": " << o.mesh.mat.metallic << ", \"roughness\": " << o.mesh.mat.roughness << "},\n"
+           << "        \"transform\": {\"position\": [" << o.cur_pos.x << ", " << o.cur_pos.y << ", " << o.cur_pos.z
+           << "], \"rotation\": [" << o.cur_rot.x << ", " << o.cur_rot.y << ", " << o.cur_rot.z
+           << "], \"scale\": [" << o.cur_scale.x << ", " << o.cur_scale.y << ", " << o.cur_scale.z << "]}\n"
+           << "      }";
+    }
+    js << "\n    ]\n  }]\n}\n";
+
+    std::string content = js.str();
+    FILE* fp = std::fopen(path.c_str(), "w");
+    if (!fp) return false;
+    size_t w = std::fwrite(content.data(), 1, content.size(), fp);
+    if (std::fclose(fp) != 0) return false;
+    return w == content.size();
 }
 
 } // namespace axm

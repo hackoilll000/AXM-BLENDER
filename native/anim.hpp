@@ -158,6 +158,132 @@ inline IKSolveResult solve_two_bone_ik(const Vec3& root_pos, float L1, float L2,
     };
 }
 
+// =====================================================================
+// Skeletal Rigging & Linear Blend Skinning (LBS)
+// =====================================================================
+struct Bone {
+    std::string name = "Bone";
+    std::string parent;
+    int parent_idx = -1;
+    Vec3 head{0, 0, 0};
+    Vec3 tail{0, 10, 0};
+    Vec3 bind_rot_deg{0, 0, 0};
+    AnimTrack<Vec3> rot_anim;
+    AnimTrack<Vec3> pos_anim;
+};
+
+struct SkinInfluence {
+    int bone_idx[4] = {-1, -1, -1, -1};
+    float weight[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+};
+
+struct SkeletonConfig {
+    bool enabled = false;
+    float influence_radius = 8.0f;
+    std::vector<Bone> bones;
+};
+
+inline float dist_point_to_segment(const Vec3& p, const Vec3& a, const Vec3& b) {
+    Vec3 ab = b - a;
+    float ab2 = dot(ab, ab);
+    if (ab2 < 1e-8f) return length(p - a);
+    float t = std::clamp(dot(p - a, ab) / ab2, 0.0f, 1.0f);
+    return length(p - (a + ab * t));
+}
+
+inline void finalize_skeleton_hierarchy(SkeletonConfig& skel) {
+    for (size_t i = 0; i < skel.bones.size(); ++i) {
+        skel.bones[i].parent_idx = -1;
+        if (!skel.bones[i].parent.empty()) {
+            for (size_t j = 0; j < skel.bones.size(); ++j) {
+                if (i != j && skel.bones[j].name == skel.bones[i].parent) {
+                    skel.bones[i].parent_idx = static_cast<int>(j);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+inline std::vector<SkinInfluence> compute_auto_skin_weights(const SkeletonConfig& skel,
+                                                            const std::vector<Vec3>& verts) {
+    std::vector<SkinInfluence> infl(verts.size());
+    if (skel.bones.empty()) return infl;
+    float falloff = std::max(0.5f, skel.influence_radius);
+
+    for (size_t vi = 0; vi < verts.size(); ++vi) {
+        const Vec3& p = verts[vi];
+        struct BW { int idx; float w; };
+        std::vector<BW> cands;
+        cands.reserve(skel.bones.size());
+        for (size_t bi = 0; bi < skel.bones.size(); ++bi) {
+            float d = dist_point_to_segment(p, skel.bones[bi].head, skel.bones[bi].tail);
+            float w = 1.0f / std::pow(d + 0.25f * falloff, 2.2f);
+            cands.push_back({static_cast<int>(bi), w});
+        }
+        std::sort(cands.begin(), cands.end(), [](const BW& a, const BW& b) { return a.w > b.w; });
+        float sum = 0.0f;
+        int keep = std::min<int>(4, static_cast<int>(cands.size()));
+        for (int k = 0; k < keep; ++k) sum += cands[k].w;
+        for (int k = 0; k < keep; ++k) {
+            infl[vi].bone_idx[k] = cands[k].idx;
+            infl[vi].weight[k] = (sum > 1e-8f) ? (cands[k].w / sum) : (k == 0 ? 1.0f : 0.0f);
+        }
+    }
+    return infl;
+}
+
+inline void deform_skinned_mesh_lbs(const SkeletonConfig& skel, float t_sec,
+                                    const std::vector<Vec3>& rest_verts,
+                                    const std::vector<SkinInfluence>& influences,
+                                    std::vector<Vec3>& out_verts) {
+    size_t nb = skel.bones.size();
+    if (nb == 0 || rest_verts.empty() || influences.size() != rest_verts.size()) return;
+
+    // Solve bone local->world delta matrices (pivot at parent tail / bone head)
+    std::vector<Mat4> world_mats(nb);
+    std::vector<Mat4> delta_mats(nb);
+    std::vector<uint8_t> solved(nb, 0);
+
+    auto solve_bone = [&](auto& self, size_t bi, int depth) -> void {
+        if (solved[bi] || depth > 32) return;
+        const Bone& b = skel.bones[bi];
+        Vec3 cur_rot = b.rot_anim.evaluate(t_sec, b.bind_rot_deg);
+        Vec3 cur_off = b.pos_anim.evaluate(t_sec, Vec3(0, 0, 0));
+        Vec3 local_pivot = b.head;
+        if (b.parent_idx >= 0) {
+            self(self, static_cast<size_t>(b.parent_idx), depth + 1);
+            local_pivot = b.head - skel.bones[b.parent_idx].head;
+        }
+        Mat4 local_m = Mat4::from_trs(local_pivot + cur_off, cur_rot, {1, 1, 1});
+        if (b.parent_idx >= 0) {
+            world_mats[bi] = world_mats[b.parent_idx] * local_m;
+        } else {
+            world_mats[bi] = local_m;
+        }
+        Mat4 inv_bind = Mat4::from_trs(-b.head, {0, 0, 0}, {1, 1, 1});
+        delta_mats[bi] = world_mats[bi] * inv_bind;
+        solved[bi] = 1;
+    };
+
+    for (size_t bi = 0; bi < nb; ++bi) solve_bone(solve_bone, bi, 0);
+
+    out_verts.resize(rest_verts.size());
+    for (size_t vi = 0; vi < rest_verts.size(); ++vi) {
+        const Vec3& rp = rest_verts[vi];
+        const SkinInfluence& inf = influences[vi];
+        Vec3 acc(0, 0, 0);
+        float wsum = 0.0f;
+        for (int k = 0; k < 4; ++k) {
+            if (inf.bone_idx[k] >= 0 && inf.weight[k] > 1e-5f) {
+                acc += delta_mats[inf.bone_idx[k]].transform_point(rp) * inf.weight[k];
+                wsum += inf.weight[k];
+            }
+        }
+        out_verts[vi] = (wsum > 1e-4f) ? (acc / wsum) : rp;
+    }
+}
+
 } // namespace axm
 
 #endif
