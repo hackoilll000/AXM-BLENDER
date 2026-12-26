@@ -2,6 +2,7 @@
 #define AXM_DSL_HPP
 
 #include "cad_ops.hpp"
+#include "importers.hpp"
 #include <string>
 #include <vector>
 #include <cctype>
@@ -11,7 +12,7 @@
 namespace axm {
 
 enum class TokType {
-    IDENT, NUMBER, LPAREN, RPAREN, LBRACKET, RBRACKET, COMMA, PIPE_GT, END
+    IDENT, NUMBER, STRING, LPAREN, RPAREN, LBRACKET, RBRACKET, COMMA, PIPE_GT, END
 };
 
 struct Token {
@@ -88,6 +89,19 @@ private:
                 toks.push_back({TokType::NUMBER, s, std::strtod(s.c_str(), nullptr)});
                 continue;
             }
+            if (c == '"' || c == '\'') {
+                char quote = c;
+                i++;
+                std::string s;
+                while (i < src.size() && src[i] != quote) {
+                    if (src[i] == '\\' && i + 1 < src.size()) { s += src[i + 1]; i += 2; }
+                    else { s += src[i]; i++; }
+                }
+                if (i >= src.size()) throw std::runtime_error("DSL unterminated string literal");
+                i++;
+                toks.push_back({TokType::STRING, s, 0.0});
+                continue;
+            }
             if (std::isalpha(static_cast<unsigned char>(c)) || c == '_') {
                 size_t start = i++;
                 while (i < src.size() && (std::isalnum(static_cast<unsigned char>(src[i])) || src[i] == '_')) i++;
@@ -103,6 +117,13 @@ private:
         if (t.type != TokType::NUMBER) throw std::runtime_error("DSL expected number, got '" + t.text + "'");
         advance();
         return static_cast<float>(t.num);
+    }
+
+    std::string parse_string() {
+        const Token& t = peek();
+        if (t.type != TokType::STRING) throw std::runtime_error("DSL expected quoted string, got '" + t.text + "'");
+        advance();
+        return t.text;
     }
 
     std::vector<Vec2> parse_points_2d() {
@@ -173,6 +194,17 @@ private:
         }
         std::string name = advance().text;
         expect(TokType::LPAREN, "expected '(' after primitive");
+
+        if (name == "import") {
+            std::string path = parse_string();
+            bool weld_cad = true;
+            if (peek().type == TokType::COMMA) {
+                advance();
+                weld_cad = parse_num() > 0.5f;
+            }
+            expect(TokType::RPAREN, "expected ')' after import");
+            return import_model_file(path, weld_cad);
+        }
 
         // v3.0 CAD primitives with point arrays
         if (name == "extrude") {
@@ -381,6 +413,37 @@ private:
             if (v.size() >= 6) m.mat.clearcoat = v[5];
             if (v.size() >= 7) m.mat.transmission = v[6];
             if (v.size() >= 8) m.mat.ior = v[7];
+            return m;
+        }
+        if (op == "subsurface") {
+            float s = parse_num();
+            m.mat.subsurface = std::clamp(s, 0.0f, 1.0f);
+            if (peek().type == TokType::COMMA) {
+                advance();
+                float r = parse_num();
+                expect(TokType::COMMA, "expected ',' in subsurface RGB");
+                float g = parse_num();
+                expect(TokType::COMMA, "expected ',' in subsurface RGB");
+                float b = parse_num();
+                m.mat.subsurface_color = {r, g, b};
+            }
+            expect(TokType::RPAREN, "expected ')' after subsurface");
+            return m;
+        }
+        if (op == "fracture") {
+            int pieces = 6;
+            uint32_t seed = 42u;
+            if (peek().type == TokType::NUMBER) pieces = static_cast<int>(parse_num());
+            if (peek().type == TokType::COMMA) { advance(); seed = static_cast<uint32_t>(std::max(0.0f, parse_num())); }
+            expect(TokType::RPAREN, "expected ')' after fracture");
+            return apply_fracture(m, pieces, seed);
+        }
+        if (op == "auto_uv") {
+            std::string mode = "box";
+            if (peek().type == TokType::IDENT) mode = advance().text;
+            else if (peek().type == TokType::STRING) mode = parse_string();
+            expect(TokType::RPAREN, "expected ')' after auto_uv");
+            m.compute_auto_uv(mode);
             return m;
         }
         throw std::runtime_error("Unknown pipe operation: " + op);

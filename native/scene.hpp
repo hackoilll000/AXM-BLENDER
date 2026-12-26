@@ -7,6 +7,9 @@
 #include "dsl.hpp"
 #include "anim.hpp"
 #include "scene_json.hpp"
+#include "textures.hpp"
+#include "importers.hpp"
+#include "physics.hpp"
 #include <vector>
 #include <string>
 #include <unordered_map>
@@ -17,7 +20,7 @@
 namespace axm {
 
 // =====================================================================
-// Procedural 3D Textures (object-space, zero external bitmap files)
+// Procedural 3D Textures (object-space) & Image Map Evaluation
 // =====================================================================
 namespace tex_detail {
 
@@ -69,23 +72,20 @@ struct EvaluatedSurface {
     Vec3 normal;
 };
 
-inline EvaluatedSurface evaluate_material_texture(const Material& mat, const Vec3& local_p, const Vec3& world_n) {
+inline EvaluatedSurface evaluate_material_texture(const TextureCache* cache, const Material& mat,
+                                                  const Vec3& local_p, const Vec2& uv, const Vec3& world_n) {
     EvaluatedSurface out{mat.albedo, mat.roughness, world_n};
-    if (mat.texture == "none" || mat.texture.empty()) return out;
-
-    Vec3 p = local_p * std::max(0.05f, mat.texture_scale);
+    float scale = std::max(0.05f, mat.texture_scale);
+    Vec3 p = local_p * scale;
 
     if (mat.texture == "wood") {
         float n = tex_detail::fbm_3d(p * 0.6f, 4);
         float rings = 0.5f + 0.5f * std::sin((std::hypot(p.x, p.z) * 3.5f + n * 5.0f));
-        Vec3 dark = mat.albedo * 0.42f;
-        Vec3 light = mat.albedo * 1.18f;
-        out.albedo = clamp01(lerp(dark, light, rings));
+        out.albedo = clamp01(lerp(mat.albedo * 0.42f, mat.albedo * 1.18f, rings));
         out.roughness = std::clamp(mat.roughness + (1.0f - rings) * 0.16f, 0.08f, 0.95f);
     } else if (mat.texture == "brushed_metal") {
         float streak = tex_detail::value_noise_3d(Vec3(p.x * 1.5f, p.y * 28.0f, p.z * 28.0f));
-        float f = 0.86f + streak * 0.28f;
-        out.albedo = clamp01(mat.albedo * f);
+        out.albedo = clamp01(mat.albedo * (0.86f + streak * 0.28f));
         out.roughness = std::clamp(mat.roughness + (streak - 0.5f) * 0.14f, 0.05f, 0.85f);
     } else if (mat.texture == "carbon_fiber") {
         float u = p.x * 4.0f, v = p.z * 4.0f + p.y * 2.0f;
@@ -118,7 +118,36 @@ inline EvaluatedSurface evaluate_material_texture(const Material& mat, const Vec
         out.albedo = clamp01(mat.albedo * (0.85f + n * 0.3f));
     }
 
-    if (mat.bump_strength > 1e-4f || mat.texture == "noise_bump" || mat.texture == "concrete" || mat.texture == "brushed_metal") {
+    // Real PNG/JPG/HDR texture map sampling via stb_image cache
+    if (cache) {
+        Vec2 tuv = {uv.x * scale, uv.y * scale};
+        if (!mat.albedo_map.empty()) {
+            if (const TextureImage* ti = cache->find(mat.albedo_map, true)) {
+                Vec4 c = ti->sample_bilinear(tuv.x, tuv.y);
+                out.albedo = clamp01(Vec3(c.x, c.y, c.z) * mat.albedo);
+            }
+        }
+        if (!mat.roughness_map.empty()) {
+            if (const TextureImage* rt = cache->find(mat.roughness_map, false)) {
+                Vec4 c = rt->sample_bilinear(tuv.x, tuv.y);
+                out.roughness = std::clamp(c.y * mat.roughness, 0.04f, 1.0f);
+            }
+        }
+        if (!mat.normal_map.empty()) {
+            if (const TextureImage* nt = cache->find(mat.normal_map, false)) {
+                Vec4 c = nt->sample_bilinear(tuv.x, tuv.y);
+                Vec3 tn = normalize(Vec3(c.x * 2.0f - 1.0f, c.y * 2.0f - 1.0f, std::max(0.05f, c.z * 2.0f - 1.0f)));
+                Vec3 b1, b2;
+                build_onb(world_n, b1, b2);
+                float ns = (mat.bump_strength > 0.0f) ? mat.bump_strength : 0.85f;
+                Vec3 perturbed = normalize(b1 * (tn.x * ns) + b2 * (tn.y * ns) + world_n * tn.z);
+                out.normal = perturbed;
+            }
+        }
+    }
+
+    if (mat.normal_map.empty() &&
+        (mat.bump_strength > 1e-4f || mat.texture == "noise_bump" || mat.texture == "concrete" || mat.texture == "brushed_metal")) {
         float bs = mat.bump_strength > 0.0f ? mat.bump_strength : (mat.texture == "noise_bump" ? 0.18f : 0.06f);
         float eps = 0.08f;
         float n0 = tex_detail::fbm_3d(p * 2.2f, 3);
@@ -130,8 +159,12 @@ inline EvaluatedSurface evaluate_material_texture(const Material& mat, const Vec
     return out;
 }
 
+inline EvaluatedSurface evaluate_material_texture(const Material& mat, const Vec3& local_p, const Vec3& world_n) {
+    return evaluate_material_texture(nullptr, mat, local_p, {0.5f, 0.5f}, world_n);
+}
+
 // =====================================================================
-// Lights, Fog, Camera, and Scene Graph Objects
+// Lights, Volumetric Fog, Camera, and Scene Graph Objects
 // =====================================================================
 enum class LightType { AreaRect, Point, Spot, Sun, StudioHDRI };
 
@@ -142,9 +175,9 @@ struct SceneLight {
     Vec3 direction{-0.5f, -0.7f, -0.5f};
     Vec3 color{1.0f, 0.94f, 0.86f};
     float intensity = 3.5f;
-    float radius = 12.0f;       // soft shadow radius for area/sun
+    float radius = 12.0f;
     float spot_angle_deg = 35.0f;
-    float width = 20.0f;        // area_rect size
+    float width = 20.0f;
     float height = 20.0f;
 };
 
@@ -152,6 +185,10 @@ struct FogSettings {
     bool enabled = false;
     Vec3 color{0.08f, 0.10f, 0.14f};
     float density = 0.004f;
+    float anisotropy = 0.62f;           // Henyey-Greenstein g in [-0.9..0.9]
+    float height_falloff = 0.015f;      // exponential decay above floor
+    Vec3 scatter_albedo{0.92f, 0.94f, 1.0f};
+    int volumetric_steps = 10;          // 0 = analytic Beer-Lambert only; >0 = ray-marched god-rays
 };
 
 struct SceneCameraConfig {
@@ -159,12 +196,16 @@ struct SceneCameraConfig {
     Vec3 target{0, 12, 0};
     Vec3 up{0, 1, 0};
     float fov_deg = 38.0f;
+    float aperture = 0.0f;              // lens diameter in scene units (0 = pinhole)
+    float focus_distance = -1.0f;       // <=0 means distance from eye to target
+    float shutter_open = 0.0f;          // relative shutter offset in seconds (e.g. -0.015)
+    float shutter_close = 0.0f;         // relative shutter offset in seconds (e.g. +0.015)
     CameraAnim anim;
 };
 
 struct SceneObject {
     std::string name = "Object";
-    std::string parent; // empty = world root
+    std::string parent;
     int parent_idx = -1;
     std::vector<int> children;
 
@@ -178,7 +219,20 @@ struct SceneObject {
     Vec3 scale{1, 1, 1};
     ObjectAnim anim;
 
-    // Evaluated world transform for the current frame
+    // v4.0 Physics, Fracture & Cloth Simulation Metadata
+    RigidBodyConfig rb;
+    int fracture_pieces = 0;
+    uint32_t fracture_seed = 42u;
+    ClothSimConfig cloth;
+    bool deforming = false;
+    std::vector<std::vector<Vec3>> cloth_frames;
+
+    bool visible = true;
+    float visible_start = -1.0f;
+    float visible_end = 1e9f;
+
+    // Evaluated world state at current time
+    bool cur_visible = true;
     Vec3 cur_pos{0, 0, 0};
     Vec3 cur_rot{0, 0, 0};
     Vec3 cur_scale{1, 1, 1};
@@ -186,7 +240,6 @@ struct SceneObject {
     Mat4 world_mat;
     Mat4 inv_world_mat;
     AABB world_bounds;
-    bool visible = true;
 };
 
 struct TLASNode {
@@ -204,6 +257,7 @@ struct SceneHit {
     Vec3 world_point;
     Vec3 local_point;
     Vec3 world_normal;
+    Vec2 uv{0.5f, 0.5f};
 };
 
 struct Scene {
@@ -213,18 +267,46 @@ struct Scene {
     float floor_y = 0.0f;
     bool show_floor = true;
     Vec3 floor_color{0.11f, 0.12f, 0.15f};
+    std::string hdri_env_map;
+    TextureCache tex_cache;
     FogSettings fog;
     SceneCameraConfig camera;
     std::vector<SceneLight> lights;
     std::vector<SceneObject> objects;
     std::unordered_map<std::string, int> name_to_idx;
 
-    // TLAS acceleration structure over per-object BLAS instances
+    // v4.0 Physics, Particles & IK
+    PhysicsWorldSettings physics;
+    std::vector<ParticleEmitterConfig> emitters;
+    std::vector<IKChainConfig> ik_chains;
+    std::vector<PhysicsImpactEvent> impact_events;
+    std::vector<std::vector<SimulatedParticle>> particle_frames;
+    std::vector<SimulatedParticle> cur_particles;
+    int simulated_frames = 0;
+
     std::vector<TLASNode> tlas_nodes;
     std::vector<int> tlas_order;
     AABB scene_bounds;
 
+    bool has_simulation_work() const {
+        if (physics.enabled || !emitters.empty()) return true;
+        for (const auto& o : objects) {
+            if (o.rb.enabled || o.cloth.enabled || o.fracture_pieces > 1) return true;
+        }
+        return false;
+    }
+
+    void preload_textures() {
+        if (!hdri_env_map.empty()) tex_cache.load(hdri_env_map, false);
+        for (const auto& o : objects) {
+            if (!o.mesh.mat.albedo_map.empty()) tex_cache.load(o.mesh.mat.albedo_map, true);
+            if (!o.mesh.mat.normal_map.empty()) tex_cache.load(o.mesh.mat.normal_map, false);
+            if (!o.mesh.mat.roughness_map.empty()) tex_cache.load(o.mesh.mat.roughness_map, false);
+        }
+    }
+
     void finalize_hierarchy_and_blas() {
+        preload_textures();
         name_to_idx.clear();
         for (size_t i = 0; i < objects.size(); ++i) {
             name_to_idx[objects[i].name] = static_cast<int>(i);
@@ -245,20 +327,63 @@ struct Scene {
 
     void evaluate_at_time(float t_sec) {
         int n = static_cast<int>(objects.size());
-        std::vector<uint8_t> done(n, 0);
 
-        auto solve = [&](auto& self, int idx, int depth) -> void {
-            if (done[idx] || depth > 32) return;
-            auto& o = objects[idx];
+        // 1. Update any deforming cloth meshes for timestamp t_sec
+        for (auto& o : objects) {
+            if (o.deforming && !o.cloth_frames.empty()) {
+                float u = duration_sec > 1e-5f ? std::clamp(t_sec / duration_sec, 0.0f, 1.0f) : 0.0f;
+                float fpos = u * static_cast<float>(o.cloth_frames.size() - 1);
+                size_t f0 = static_cast<size_t>(std::floor(fpos));
+                size_t f1 = std::min(f0 + 1, o.cloth_frames.size() - 1);
+                float alpha = fpos - static_cast<float>(f0);
+                const auto& v0 = o.cloth_frames[f0];
+                const auto& v1 = o.cloth_frames[f1];
+                if (o.mesh.verts.size() == v0.size() && v1.size() == v0.size()) {
+                    for (size_t k = 0; k < v0.size(); ++k) {
+                        o.mesh.verts[k] = lerp(v0[k], v1[k], alpha);
+                    }
+                    o.mesh.recompute_bounds_and_normals();
+                    o.blas.build(o.mesh);
+                }
+            }
+        }
+
+        // 2. Evaluate base keyframes + 2-Bone IK chains
+        for (int i = 0; i < n; ++i) {
+            auto& o = objects[i];
             o.cur_pos = o.anim.pos.evaluate(t_sec, o.pos);
             o.cur_rot = o.anim.rot.evaluate(t_sec, o.rot_deg);
             o.cur_scale = o.anim.scale.evaluate(t_sec, o.scale);
             o.cur_emission_strength = o.anim.emission_strength.evaluate(t_sec, o.mesh.mat.emission_strength);
+            o.cur_visible = o.visible && (t_sec >= o.visible_start) && (t_sec < o.visible_end);
+        }
 
+        for (const auto& ik : ik_chains) {
+            Vec3 tgt = ik.target_anim.evaluate(t_sec, ik.target_pos);
+            Vec3 pole = ik.pole_anim.evaluate(t_sec, ik.pole_pos);
+            IKSolveResult res = solve_two_bone_ik(ik.root_pos, ik.len1, ik.len2, tgt, pole, ik.bone_forward_axis);
+            if (name_to_idx.count(ik.root_obj)) {
+                auto& ro = objects[name_to_idx[ik.root_obj]];
+                ro.cur_pos = res.root_pos;
+                ro.cur_rot = res.root_rot_deg;
+            }
+            if (name_to_idx.count(ik.mid_obj)) {
+                auto& mo = objects[name_to_idx[ik.mid_obj]];
+                mo.cur_pos = res.mid_pos;
+                mo.cur_rot = res.mid_rot_deg;
+            }
+        }
+
+        // 3. Solve hierarchical world matrices
+        std::vector<uint8_t> done(n, 0);
+        auto solve = [&](auto& self, int idx, int depth) -> void {
+            if (done[idx] || depth > 32) return;
+            auto& o = objects[idx];
             Mat4 local = Mat4::from_trs(o.cur_pos, o.cur_rot, o.cur_scale);
             if (o.parent_idx >= 0) {
                 self(self, o.parent_idx, depth + 1);
                 o.world_mat = objects[o.parent_idx].world_mat * local;
+                o.cur_visible = o.cur_visible && objects[o.parent_idx].cur_visible;
             } else {
                 o.world_mat = local;
             }
@@ -266,8 +391,17 @@ struct Scene {
             o.world_bounds = o.world_mat.transform_aabb(o.mesh.bounds);
             done[idx] = 1;
         };
-
         for (int i = 0; i < n; ++i) solve(solve, i, 0);
+
+        // 4. Interpolate simulated particles at t_sec
+        cur_particles.clear();
+        if (!particle_frames.empty()) {
+            float u = duration_sec > 1e-5f ? std::clamp(t_sec / duration_sec, 0.0f, 1.0f) : 0.0f;
+            float fpos = u * static_cast<float>(particle_frames.size() - 1);
+            size_t f0 = static_cast<size_t>(std::round(fpos));
+            if (f0 < particle_frames.size()) cur_particles = particle_frames[f0];
+        }
+
         rebuild_tlas();
     }
 
@@ -276,7 +410,7 @@ struct Scene {
         tlas_order.clear();
         scene_bounds = AABB{};
         for (int i = 0; i < static_cast<int>(objects.size()); ++i) {
-            if (!objects[i].visible || objects[i].mesh.tris.empty()) continue;
+            if (!objects[i].cur_visible || objects[i].mesh.tris.empty()) continue;
             tlas_order.push_back(i);
             scene_bounds.expand(objects[i].world_bounds);
         }
@@ -303,7 +437,6 @@ struct Scene {
                 for (int i = 0; i < node.count; ++i) {
                     int oid = tlas_order[node.left_or_first + i];
                     const SceneObject& obj = objects[oid];
-                    // Transform world ray into object local space (preserve ray dir scale so t is true world distance!)
                     Vec3 lo = obj.inv_world_mat.transform_point(wr.origin);
                     Vec3 ld_raw = obj.inv_world_mat.transform_vector(wr.dir);
                     float ld_len = length(ld_raw);
@@ -324,6 +457,26 @@ struct Scene {
                             best.local_point = hr.point;
                             best.world_point = wr.origin + wr.dir * world_t;
                             best.world_normal = obj.inv_world_mat.transform_normal_from_inv(hr.normal);
+
+                            if (obj.mesh.uvs.size() == obj.mesh.verts.size() && hr.tri_idx >= 0) {
+                                const auto& tr = obj.mesh.tris[hr.tri_idx];
+                                float w = 1.0f - hr.u - hr.v;
+                                Vec2 u0 = obj.mesh.uvs[tr[0]];
+                                Vec2 u1 = obj.mesh.uvs[tr[1]];
+                                Vec2 u2 = obj.mesh.uvs[tr[2]];
+                                best.uv = {w * u0.x + hr.u * u1.x + hr.v * u2.x,
+                                           w * u0.y + hr.u * u1.y + hr.v * u2.y};
+                            } else {
+                                // Smooth triplanar fallback
+                                Vec3 wn = best.world_normal;
+                                if (std::fabs(wn.y) >= std::fabs(wn.x) && std::fabs(wn.y) >= std::fabs(wn.z)) {
+                                    best.uv = {hr.point.x * 0.1f, hr.point.z * 0.1f};
+                                } else if (std::fabs(wn.x) >= std::fabs(wn.z)) {
+                                    best.uv = {hr.point.z * 0.1f, hr.point.y * 0.1f};
+                                } else {
+                                    best.uv = {hr.point.x * 0.1f, hr.point.y * 0.1f};
+                                }
+                            }
                         }
                     }
                 }
@@ -347,7 +500,6 @@ struct Scene {
             if (node.count > 0) {
                 for (int i = 0; i < node.count; ++i) {
                     const SceneObject& obj = objects[tlas_order[node.left_or_first + i]];
-                    // Glass/transmissive objects cast minimal hard shadows
                     if (obj.mesh.mat.transmission > 0.7f) continue;
                     Vec3 lo = obj.inv_world_mat.transform_point(wr.origin);
                     Vec3 ld_raw = obj.inv_world_mat.transform_vector(wr.dir);
@@ -424,11 +576,10 @@ inline std::vector<CollisionEvent> check_scene_collisions(Scene& scene, int samp
             for (int j = i + 1; j < n; ++j) {
                 const auto& a = scene.objects[i];
                 const auto& b = scene.objects[j];
-                if (!a.visible || !b.visible) continue;
+                if (!a.cur_visible || !b.cur_visible) continue;
                 if (skip_parent_child && (a.parent_idx == j || b.parent_idx == i)) continue;
                 if (!aabb_overlaps_strict(a.world_bounds, b.world_bounds, 0.05f)) continue;
 
-                // Narrow-phase check: sample world triangle overlap (stride if very high poly)
                 bool hit = false;
                 size_t step_a = std::max<size_t>(1, a.mesh.tris.size() / 96);
                 size_t step_b = std::max<size_t>(1, b.mesh.tris.size() / 96);
@@ -510,17 +661,22 @@ inline Material read_material(const JsonValue& jm, const std::string& obj_name) 
     if (jm.has("clearcoat")) m.clearcoat = jm.get("clearcoat").as_f(m.clearcoat);
     if (jm.has("ior")) m.ior = jm.get("ior").as_f(m.ior);
     if (jm.has("transmission")) m.transmission = jm.get("transmission").as_f(m.transmission);
+    if (jm.has("subsurface")) m.subsurface = std::clamp(jm.get("subsurface").as_f(m.subsurface), 0.0f, 1.0f);
+    if (jm.has("subsurface_color")) m.subsurface_color = read_vec3(jm.get("subsurface_color"), m.subsurface_color);
     if (jm.has("emission")) m.emission = read_vec3(jm.get("emission"), m.emission);
     if (jm.has("emission_strength")) m.emission_strength = jm.get("emission_strength").as_f(m.emission_strength);
     if (jm.has("texture")) m.texture = jm.get("texture").as_s("none");
     if (jm.has("texture_scale")) m.texture_scale = jm.get("texture_scale").as_f(1.0f);
     if (jm.has("bump_strength")) m.bump_strength = jm.get("bump_strength").as_f(0.0f);
+    if (jm.has("albedo_map")) m.albedo_map = jm.get("albedo_map").as_s("");
+    if (jm.has("normal_map")) m.normal_map = jm.get("normal_map").as_s("");
+    if (jm.has("roughness_map")) m.roughness_map = jm.get("roughness_map").as_s("");
     return m;
 }
 
 } // namespace scene_io_detail
 
-inline Scene load_scene_from_file(const std::string& path) {
+inline Scene load_scene_from_file(const std::string& path, bool run_physics_if_present = true) {
     JsonValue root = load_json_file(path);
     if (!root.is_obj()) throw std::runtime_error("Scene root must be a JSON object");
 
@@ -531,12 +687,24 @@ inline Scene load_scene_from_file(const std::string& path) {
     sc.floor_y = root.get("floor_y").as_f(0.0f);
     sc.show_floor = root.has("show_floor") ? root.get("show_floor").as_b(true) : true;
     if (root.has("floor_color")) sc.floor_color = scene_io_detail::read_vec3(root.get("floor_color"), sc.floor_color);
+    if (root.has("hdri_env_map")) sc.hdri_env_map = root.get("hdri_env_map").as_s("");
+
+    if (root.has("physics") && root.get("physics").is_obj()) {
+        const auto& jp = root.get("physics");
+        sc.physics.enabled = jp.get("enabled").as_b(true);
+        sc.physics.gravity = scene_io_detail::read_vec3(jp.get("gravity"), sc.physics.gravity);
+        sc.physics.substeps = std::clamp(jp.get("substeps").as_i(8), 1, 24);
+    }
 
     if (root.has("fog") && root.get("fog").is_obj()) {
         const auto& jf = root.get("fog");
         sc.fog.enabled = jf.get("enabled").as_b(true);
         sc.fog.density = jf.get("density").as_f(0.004f);
         sc.fog.color = scene_io_detail::read_vec3(jf.get("color"), sc.fog.color);
+        sc.fog.anisotropy = std::clamp(jf.get("anisotropy").as_f(sc.fog.anisotropy), -0.9f, 0.9f);
+        sc.fog.height_falloff = std::max(0.0f, jf.get("height_falloff").as_f(sc.fog.height_falloff));
+        sc.fog.scatter_albedo = scene_io_detail::read_vec3(jf.get("scatter_albedo"), sc.fog.scatter_albedo);
+        sc.fog.volumetric_steps = std::clamp(jf.get("volumetric_steps").as_i(sc.fog.volumetric_steps), 0, 32);
     }
 
     if (root.has("camera") && root.get("camera").is_obj()) {
@@ -545,6 +713,10 @@ inline Scene load_scene_from_file(const std::string& path) {
         sc.camera.target = scene_io_detail::read_vec3(jc.get("target"), sc.camera.target);
         sc.camera.up = scene_io_detail::read_vec3(jc.get("up"), sc.camera.up);
         sc.camera.fov_deg = jc.get("fov").as_f(jc.get("fov_deg").as_f(38.0f));
+        sc.camera.aperture = std::max(0.0f, jc.get("aperture").as_f(0.0f));
+        sc.camera.focus_distance = jc.get("focus_distance").as_f(jc.get("focus").as_f(-1.0f));
+        sc.camera.shutter_open = jc.get("shutter_open").as_f(0.0f);
+        sc.camera.shutter_close = jc.get("shutter_close").as_f(0.0f);
         if (jc.has("anim") && jc.get("anim").is_obj()) {
             const auto& ja = jc.get("anim");
             sc.camera.anim.eye = scene_io_detail::read_vec3_track(ja.get("eye"));
@@ -586,19 +758,29 @@ inline Scene load_scene_from_file(const std::string& path) {
         o.name = jo.get("name").as_s("Object_" + std::to_string(sc.objects.size()));
         o.parent = jo.get("parent").as_s("");
         o.dsl = jo.get("dsl").as_s(jo.get("pipe").as_s(""));
-        if (o.dsl.empty()) {
+        std::string import_path = jo.get("import").as_s("");
+
+        if (!import_path.empty()) {
+            o.mesh = import_model_file(import_path, true);
+        } else if (!o.dsl.empty()) {
+            o.mesh = eval_pipe_dsl(o.dsl);
+        } else {
             std::string prim = jo.get("primitive").as_s("box");
             float sz = jo.get("size").as_f(10.0f);
             o.dsl = prim + "(" + std::to_string(sz) + ")";
+            o.mesh = eval_pipe_dsl(o.dsl);
         }
-        o.mesh = eval_pipe_dsl(o.dsl);
         o.mesh.name = o.name;
         if (jo.has("ground") && jo.get("ground").as_b(false)) o.mesh.ground();
+        if (jo.has("auto_uv")) o.mesh.compute_auto_uv(jo.get("auto_uv").as_s("box"));
+        else if (o.mesh.uvs.size() != o.mesh.verts.size()) o.mesh.compute_auto_uv("box");
 
         o.pos = scene_io_detail::read_vec3(jo.get("pos").is_arr() ? jo.get("pos") : jo.get("position"), {0, 0, 0});
         o.rot_deg = scene_io_detail::read_vec3(jo.get("rot").is_arr() ? jo.get("rot") : jo.get("rotation"), {0, 0, 0});
         o.scale = scene_io_detail::read_vec3(jo.get("scale"), {1, 1, 1});
         o.visible = jo.has("visible") ? jo.get("visible").as_b(true) : true;
+        if (jo.has("visible_start")) o.visible_start = jo.get("visible_start").as_f(-1.0f);
+        if (jo.has("visible_end")) o.visible_end = jo.get("visible_end").as_f(1e9f);
 
         if (jo.has("material")) {
             o.mesh.mat = scene_io_detail::read_material(jo.get("material"), o.name);
@@ -610,10 +792,97 @@ inline Scene load_scene_from_file(const std::string& path) {
             o.anim.scale = scene_io_detail::read_vec3_track(ja.get("scale"));
             o.anim.emission_strength = scene_io_detail::read_float_track(ja.get("emission"));
         }
+        if (jo.has("fracture")) {
+            const auto& jfr = jo.get("fracture");
+            if (jfr.is_num()) o.fracture_pieces = jfr.as_i(0);
+            else if (jfr.is_obj()) {
+                o.fracture_pieces = jfr.get("pieces").as_i(6);
+                o.fracture_seed = static_cast<uint32_t>(jfr.get("seed").as_i(42));
+            }
+        }
+        if (jo.has("rigid_body") && jo.get("rigid_body").is_obj()) {
+            const auto& jrb = jo.get("rigid_body");
+            o.rb.enabled = jrb.get("enabled").as_b(true);
+            o.rb.mass = std::max(0.0f, jrb.get("mass").as_f(1.0f));
+            o.rb.restitution = jrb.get("restitution").as_f(0.45f);
+            o.rb.friction = jrb.get("friction").as_f(0.50f);
+            o.rb.linear_damping = jrb.get("linear_damping").as_f(0.02f);
+            o.rb.angular_damping = jrb.get("angular_damping").as_f(0.05f);
+            o.rb.velocity = scene_io_detail::read_vec3(jrb.get("velocity"), {0, 0, 0});
+            o.rb.angular_velocity = scene_io_detail::read_vec3(jrb.get("angular_velocity"), {0, 0, 0});
+            o.rb.collider = jrb.get("collider").as_s("auto");
+            o.rb.shatter_on_impact = jrb.get("shatter_on_impact").as_b(false);
+            o.rb.impact_shatter_speed = jrb.get("impact_shatter_speed").as_f(4.0f);
+        }
+        if (jo.has("cloth_sim") && jo.get("cloth_sim").is_obj()) {
+            const auto& jcl = jo.get("cloth_sim");
+            o.cloth.enabled = jcl.get("enabled").as_b(true);
+            o.cloth.cols = jcl.get("cols").as_i(16);
+            o.cloth.rows = jcl.get("rows").as_i(10);
+            o.cloth.width = jcl.get("width").as_f(20.0f);
+            o.cloth.height = jcl.get("height").as_f(14.0f);
+            o.cloth.pin_mode = jcl.get("pin_mode").as_s("left");
+            o.cloth.wind = scene_io_detail::read_vec3(jcl.get("wind"), o.cloth.wind);
+            o.cloth.wind_turbulence = jcl.get("wind_turbulence").as_f(6.5f);
+            o.cloth.stiffness = jcl.get("stiffness").as_f(0.92f);
+            o.cloth.damping = jcl.get("damping").as_f(0.025f);
+        }
         sc.objects.push_back(std::move(o));
     }
 
+    const JsonValue& em_arr = root.has("particle_emitters") ? root.get("particle_emitters") : root.get("emitters");
+    if (em_arr.is_arr()) {
+        for (const auto& je : em_arr.arr) {
+            if (!je.is_obj()) continue;
+            ParticleEmitterConfig pe;
+            pe.enabled = je.get("enabled").as_b(true);
+            pe.name = je.get("name").as_s("Particles");
+            pe.parent = je.get("parent").as_s("");
+            pe.origin = scene_io_detail::read_vec3(je.get("origin").is_arr() ? je.get("origin") : je.get("pos"), {0, 0, 0});
+            pe.emit_dir = scene_io_detail::read_vec3(je.get("dir").is_arr() ? je.get("dir") : je.get("emit_dir"), {0, -1, 0});
+            pe.spread_deg = je.get("spread_deg").as_f(22.0f);
+            pe.speed_min = je.get("speed_min").as_f(12.0f);
+            pe.speed_max = je.get("speed_max").as_f(26.0f);
+            pe.rate = je.get("rate").as_f(120.0f);
+            pe.lifetime = je.get("lifetime").as_f(0.75f);
+            pe.gravity = scene_io_detail::read_vec3(je.get("gravity"), {0, -4.0f, 0});
+            pe.drag = je.get("drag").as_f(0.8f);
+            pe.size_start = je.get("size_start").as_f(1.4f);
+            pe.size_end = je.get("size_end").as_f(0.2f);
+            pe.color_start = scene_io_detail::read_vec3(je.get("color_start"), {1.0f, 0.82f, 0.35f});
+            pe.color_end = scene_io_detail::read_vec3(je.get("color_end"), {1.0f, 0.22f, 0.05f});
+            pe.emission_start = je.get("emission_start").as_f(9.0f);
+            pe.emission_end = je.get("emission_end").as_f(0.5f);
+            pe.seed = static_cast<uint32_t>(je.get("seed").as_i(1337));
+            sc.emitters.push_back(std::move(pe));
+        }
+    }
+
+    if (root.has("ik_chains") && root.get("ik_chains").is_arr()) {
+        for (const auto& jik : root.get("ik_chains").arr) {
+            if (!jik.is_obj()) continue;
+            IKChainConfig ik;
+            ik.name = jik.get("name").as_s("IKArm");
+            ik.root_obj = jik.get("root_obj").as_s("");
+            ik.mid_obj = jik.get("mid_obj").as_s("");
+            ik.root_pos = scene_io_detail::read_vec3(jik.get("root_pos"), {0, 0, 0});
+            ik.len1 = jik.get("len1").as_f(10.0f);
+            ik.len2 = jik.get("len2").as_f(10.0f);
+            ik.target_pos = scene_io_detail::read_vec3(jik.get("target_pos"), {10, 5, 0});
+            ik.pole_pos = scene_io_detail::read_vec3(jik.get("pole_pos"), {0, 10, 10});
+            ik.bone_forward_axis = scene_io_detail::read_vec3(jik.get("bone_axis"), {0, 1, 0});
+            if (jik.has("anim") && jik.get("anim").is_obj()) {
+                ik.target_anim = scene_io_detail::read_vec3_track(jik.get("anim").get("target"));
+                ik.pole_anim = scene_io_detail::read_vec3_track(jik.get("anim").get("pole"));
+            }
+            sc.ik_chains.push_back(std::move(ik));
+        }
+    }
+
     sc.finalize_hierarchy_and_blas();
+    if (run_physics_if_present && sc.has_simulation_work()) {
+        simulate_scene_physics_and_vfx(sc);
+    }
     return sc;
 }
 

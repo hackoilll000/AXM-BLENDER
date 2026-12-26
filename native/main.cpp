@@ -10,6 +10,7 @@
 #include <vector>
 #include <chrono>
 #include <cstring>
+#include <cstdio>
 #include <sys/stat.h>
 #include <sys/resource.h>
 
@@ -46,7 +47,7 @@ static std::string json_escape(const std::string& s) {
 
 static void print_usage() {
     std::cerr
-        << "AXM-BLENDER v3.0 Native Engine CLI (Multi-Object Scene + CAD + Keyframe Animator)\n"
+        << "AXM-BLENDER v4.0 Native Engine CLI (Hollywood VFX, Physics, Importers & Cinema Path Tracer)\n"
         << "Usage:\n"
         << "  axm-blender-cli --scene <file.axmscene|json> [options]\n"
         << "  axm-blender-cli --pipe \"<dsl>\" [options]\n"
@@ -55,19 +56,55 @@ static void print_usage() {
         << "\nOptions:\n"
         << "  --ground                   Shift single mesh so min.y == 0\n"
         << "  --topology                 Compute half-edge/edge-hash manifold & watertight report\n"
+        << "  --simulate-physics         Run rigid-body, Voronoi shatter, PBD cloth & particle simulation\n"
+        << "  --events-json <path>       Export physics impact timestamps JSON\n"
         << "  --check-collisions         Check AABB + triangle overlaps across animated scene frames\n"
-        << "  --time <sec>               Evaluate scene animation at timestamp <sec>\n"
-        << "  --export-glb <path>        Export binary glTF 2.0 (.glb) (multi-object + hierarchy + anim)\n"
+        << "  --time <sec>               Evaluate scene animation / physics at timestamp <sec>\n"
+        << "  --export-glb <path>        Export binary glTF 2.0 (.glb)\n"
         << "  --export-stl <path>        Export binary STL (.stl)\n"
         << "  --export-obj <path>        Export Wavefront OBJ + MTL (.obj)\n"
         << "  --export-kineta <path>     Export KINETA v1.0 scene JSON (.kineta.json)\n"
         << "  --preview-grid <path>      Render 2x2 4-angle studio PNG (Front/Side/Top/Isometric)\n"
-        << "  --render <path>            Render single PBR path-traced PNG (A-Trous denoised)\n"
+        << "  --render <path>            Render cinema PBR path-traced PNG (DoF/Volumetrics/A-Trous)\n"
         << "  --thumbnail <path>         Render 2D+3D hybrid thumbnail PNG\n"
-        << "  --render-video <path>      Render animated or orbiting H.264 MP4 via ffmpeg\n"
+        << "  --render-video <path>      Render animated H.264 yuv420p MP4 via ffmpeg\n"
+        << "  --audio <path>             Mux WAV/MP3 audio track into rendered MP4 (-c:a aac)\n"
+        << "  --aperture <f>             Thin-lens Depth of Field aperture diameter\n"
+        << "  --focus-dist <d>           Focal plane distance from camera\n"
+        << "  --shutter <sec>            Motion-blur shutter duration in seconds\n"
         << "  --preset <youtube|shorts|square|hd>\n"
         << "  --title <text> --subtitle <text> --badge <text>\n"
         << "  --width W --height H --samples S --bounces B --frames N --fps F --wireframe --no-denoise\n";
+}
+
+static bool write_physics_events_json(const Scene& sc, const std::string& path) {
+    std::ostringstream js;
+    js << std::fixed << std::setprecision(4);
+    js << "{\n"
+       << "  \"scene\": \"" << json_escape(sc.name) << "\",\n"
+       << "  \"fps\": " << sc.fps << ",\n"
+       << "  \"duration_sec\": " << sc.duration_sec << ",\n"
+       << "  \"simulated_frames\": " << sc.simulated_frames << ",\n"
+       << "  \"impact_count\": " << sc.impact_events.size() << ",\n"
+       << "  \"impacts\": [\n";
+    for (size_t i = 0; i < sc.impact_events.size(); ++i) {
+        const auto& ev = sc.impact_events[i];
+        js << "    {\"frame\": " << ev.frame
+           << ", \"time_sec\": " << ev.time_sec
+           << ", \"body_a\": \"" << json_escape(ev.body_a) << "\""
+           << ", \"body_b\": \"" << json_escape(ev.body_b) << "\""
+           << ", \"impact_speed\": " << ev.impact_speed
+           << ", \"contact\": [" << ev.contact_point.x << ", " << ev.contact_point.y << ", " << ev.contact_point.z << "]"
+           << ", \"triggered_shatter\": " << (ev.triggered_shatter ? "true" : "false") << "}"
+           << (i + 1 < sc.impact_events.size() ? "," : "") << "\n";
+    }
+    js << "  ]\n}\n";
+    std::string data = js.str();
+    FILE* fp = std::fopen(path.c_str(), "w");
+    if (!fp) return false;
+    size_t w = std::fwrite(data.data(), 1, data.size(), fp);
+    std::fclose(fp);
+    return w == data.size();
 }
 
 static int run_benchmark() {
@@ -88,24 +125,67 @@ static int run_benchmark() {
     Mesh cad = eval_pipe_dsl(dsl);
     double ms_cad = now_ms() - t0;
 
-    // 3. v3.0 CAD ops (extrude + revolve + sweep + subdivide)
+    // 3. CAD ops + v4.0 Watertight Fracture(6)
     t0 = now_ms();
     Mesh ext_m = eval_pipe_dsl("extrude([[0,0],[12,0],[12,4],[4,4],[4,12],[0,12]], 6)");
     Mesh rev_m = eval_pipe_dsl("revolve([[0,0],[6,0],[5,4],[2.5,8],[4,12],[0,12]], 32, 360)");
     Mesh swp_m = eval_pipe_dsl("sweep(1.2, [[0,0,0],[6,4,0],[12,4,6],[18,0,6]], 16)");
     Mesh sub_m = eval_pipe_dsl("box(10,10,10) |> subdivide(2)");
     double ms_cad_v3 = now_ms() - t0;
+
+    t0 = now_ms();
+    auto shards = fracture_mesh(make_box(16, 16, 16), 6, 42u);
+    double ms_fracture = now_ms() - t0;
+    bool fracture_wt = !shards.empty();
+    for (const auto& s : shards) {
+        TopologyReport tr = check_topology(s);
+        if (!tr.is_watertight || tr.open_edges != 0) fracture_wt = false;
+    }
+
     bool v3_all_wt = check_topology(ext_m).is_watertight &&
                      check_topology(rev_m).is_watertight &&
                      check_topology(swp_m).is_watertight &&
-                     check_topology(sub_m).is_watertight;
+                     check_topology(sub_m).is_watertight &&
+                     fracture_wt;
 
-    // 4. Topology validation on CAD mesh
+    // 4. Physics + Cloth + Particle Simulation Benchmark (60 frames, 8 substeps)
+    t0 = now_ms();
+    Scene pscene;
+    pscene.fps = 30;
+    pscene.duration_sec = 2.0f;
+    pscene.physics.enabled = true;
+    {
+        SceneObject ball;
+        ball.name = "BenchBall";
+        ball.mesh = make_sphere(3.0f, 16, 12);
+        ball.pos = {0, 20, 0};
+        ball.rb.enabled = true;
+        ball.rb.mass = 2.0f;
+        ball.rb.restitution = 0.65f;
+        pscene.objects.push_back(std::move(ball));
+
+        SceneObject cloth_obj;
+        cloth_obj.name = "BenchCloth";
+        cloth_obj.cloth.enabled = true;
+        cloth_obj.cloth.cols = 14;
+        cloth_obj.cloth.rows = 10;
+        pscene.objects.push_back(std::move(cloth_obj));
+
+        ParticleEmitterConfig pe;
+        pe.enabled = true;
+        pe.rate = 120.0f;
+        pscene.emitters.push_back(pe);
+    }
+    pscene.finalize_hierarchy_and_blas();
+    simulate_scene_physics_and_vfx(pscene, 60);
+    double ms_physics = now_ms() - t0;
+
+    // 5. Topology validation on CAD mesh
     t0 = now_ms();
     TopologyReport topo = check_topology(cad);
     double ms_topo = now_ms() - t0;
 
-    // 5. SAH BVH Build + 500k Ray Traversal Throughput
+    // 6. SAH BVH Build + 500k Ray Traversal Throughput
     t0 = now_ms();
     BVH bvh;
     bvh.build(cad);
@@ -127,10 +207,10 @@ static int run_benchmark() {
     double ms_rays = now_ms() - t0;
     double mrays_per_sec = (N_RAYS / 1e6) / std::max(1e-6, ms_rays / 1000.0);
 
-    // 6. Real CPU Path Trace (640x480, 8 SPP, 4 bounces)
+    // 7. Real CPU Path Trace (640x480, 8 SPP, 4 bounces + thin-lens DoF)
     Camera cam;
     float diag = length(cad.bounds.extent());
-    cam.look_at(ctr + Vec3(diag * 1.1f, diag * 0.85f, diag * 1.1f), ctr, {0, 1, 0}, 38.0f, 640.0f / 480.0f);
+    cam.look_at(ctr + Vec3(diag * 1.1f, diag * 0.85f, diag * 1.1f), ctr, {0, 1, 0}, 38.0f, 640.0f / 480.0f, 0.35f, diag * 1.75f);
     RenderSettings rs{640, 480, 8, 4, false, true, 1.0f};
     t0 = now_ms();
     auto img = render_view_rgb(bvh, cad.mat, cam, rs);
@@ -144,14 +224,18 @@ static int run_benchmark() {
     std::cout << std::fixed << std::setprecision(3)
               << "{\n"
               << "  \"success\": true,\n"
-              << "  \"version\": \"3.0\",\n"
+              << "  \"version\": \"4.0\",\n"
               << "  \"threads\": " << threads << ",\n"
               << "  \"peak_rss_mb\": " << (get_peak_rss_kb() / 1024.0) << ",\n"
               << "  \"spheres_1000_ms\": " << ms_spheres << ",\n"
               << "  \"spheres_total_tris\": " << total_tris << ",\n"
               << "  \"cad_pipe_ms\": " << ms_cad << ",\n"
               << "  \"cad_v3_ops_ms\": " << ms_cad_v3 << ",\n"
+              << "  \"fracture_6shards_ms\": " << ms_fracture << ",\n"
+              << "  \"fracture_all_watertight\": " << (fracture_wt ? "true" : "false") << ",\n"
               << "  \"cad_v3_all_watertight\": " << (v3_all_wt ? "true" : "false") << ",\n"
+              << "  \"physics_60f_ms\": " << ms_physics << ",\n"
+              << "  \"physics_impacts_detected\": " << pscene.impact_events.size() << ",\n"
               << "  \"cad_vert_count\": " << topo.vert_count << ",\n"
               << "  \"cad_tri_count\": " << topo.tri_count << ",\n"
               << "  \"cad_is_watertight\": " << (topo.is_watertight ? "true" : "false") << ",\n"
@@ -171,17 +255,31 @@ static int run_benchmark() {
 }
 
 static int run_scene_mode(const std::string& scene_path,
-                          bool do_collisions, float eval_time,
+                          bool do_collisions, bool do_physics, float eval_time,
                           const std::string& out_glb,
                           const std::string& out_preview,
                           const std::string& out_render,
                           const std::string& out_video,
+                          const std::string& events_json,
+                          const std::string& audio_path,
                           int width, int height, bool custom_size,
                           int samples, int bounces, int frames, int fps,
-                          bool do_denoise, double t_total) {
+                          bool custom_fps, bool custom_frames,
+                          bool do_denoise, float aperture_ovr, float focus_ovr, float shutter_ovr,
+                          double t_total) {
     double t_load = now_ms();
-    Scene sc = load_scene_from_file(scene_path);
+    Scene sc = load_scene_from_file(scene_path, false);
+    if (custom_fps && fps > 0) sc.fps = fps;
     double load_ms = now_ms() - t_load;
+
+    double phys_ms = 0.0;
+    if (do_physics || sc.has_simulation_work()) {
+        double tp = now_ms();
+        if (do_physics) sc.physics.enabled = true;
+        int sim_frames = custom_frames ? std::max(2, frames) : 0;
+        simulate_scene_physics_and_vfx(sc, sim_frames);
+        phys_ms = now_ms() - tp;
+    }
 
     if (eval_time > 0.0f) sc.evaluate_at_time(eval_time);
 
@@ -205,6 +303,8 @@ static int run_scene_mode(const std::string& scene_path,
                 << ",\"is_manifold\":" << (o.topo.is_manifold ? "true" : "false")
                 << ",\"is_watertight\":" << (o.topo.is_watertight ? "true" : "false")
                 << ",\"texture\":\"" << json_escape(o.mesh.mat.texture) << "\""
+                << ",\"pos\":[" << o.cur_pos.x << "," << o.cur_pos.y << "," << o.cur_pos.z << "]"
+                << ",\"rot\":[" << o.cur_rot.x << "," << o.cur_rot.y << "," << o.cur_rot.z << "]"
                 << "}";
     }
     objs_js << "]";
@@ -222,7 +322,32 @@ static int run_scene_mode(const std::string& scene_path,
         << "  \"all_watertight\": " << (all_watertight ? "true" : "false") << ",\n"
         << "  \"light_count\": " << sc.lights.size() << ",\n"
         << "  \"build_ms\": " << load_ms << ",\n"
+        << "  \"physics_sim_ms\": " << phys_ms << ",\n"
+        << "  \"physics_impact_count\": " << sc.impact_events.size() << ",\n"
         << "  \"objects\": " << objs_js.str();
+
+    if (!sc.impact_events.empty() || do_physics) {
+        out << ",\n  \"physics_impacts\": [";
+        size_t lim = std::min<size_t>(sc.impact_events.size(), 64);
+        for (size_t i = 0; i < lim; ++i) {
+            const auto& ev = sc.impact_events[i];
+            if (i) out << ",";
+            out << "{\"frame\":" << ev.frame
+                << ",\"time_sec\":" << ev.time_sec
+                << ",\"body_a\":\"" << json_escape(ev.body_a) << "\""
+                << ",\"body_b\":\"" << json_escape(ev.body_b) << "\""
+                << ",\"impact_speed\":" << ev.impact_speed
+                << ",\"shatter\":" << (ev.triggered_shatter ? "true" : "false") << "}";
+        }
+        out << "]";
+    }
+
+    if (!events_json.empty()) {
+        if (!write_physics_events_json(sc, events_json)) {
+            throw std::runtime_error("Failed to write events JSON: " + events_json);
+        }
+        out << ",\n  \"events_json\": {\"path\": \"" << json_escape(events_json) << "\", \"bytes\": " << file_size(events_json) << "}";
+    }
 
     if (do_collisions) {
         int col_frames = std::max(8, frames);
@@ -243,6 +368,7 @@ static int run_scene_mode(const std::string& scene_path,
                 << ",\"overlap\":[" << evs[i].overlap_size.x << "," << evs[i].overlap_size.y << "," << evs[i].overlap_size.z << "]}";
         }
         out << "]\n  }";
+        if (eval_time > 0.0f) sc.evaluate_at_time(eval_time);
     }
 
     if (!out_glb.empty()) {
@@ -261,9 +387,8 @@ static int run_scene_mode(const std::string& scene_path,
         double t_r = now_ms();
         int rw = custom_size ? width : 1280;
         int rh = custom_size ? height : 720;
-        Camera cam = make_scene_camera(sc, eval_time, static_cast<float>(rw) / static_cast<float>(rh));
         RenderSettings rs{rw, rh, samples, bounces, false, do_denoise, 1.0f};
-        auto rgb = render_scene_rgb(sc, cam, rs);
+        auto rgb = render_scene_cinema_rgb(sc, eval_time, rs, aperture_ovr, focus_ovr, shutter_ovr);
         if (!write_png(out_render, rw, rh, 3, rgb.data()))
             throw std::runtime_error("Failed to write scene render PNG: " + out_render);
         out << ",\n  \"render\": {\"path\": \"" << json_escape(out_render) << "\", \"width\": " << rw
@@ -275,11 +400,13 @@ static int run_scene_mode(const std::string& scene_path,
         double t_r = now_ms();
         int vw = custom_size ? width : 640;
         int vh = custom_size ? height : 360;
-        int vfps = fps > 0 ? fps : sc.fps;
-        if (!render_scene_video_mp4(sc, out_video, vw, vh, frames, vfps, samples, bounces))
+        int vfps = sc.fps > 0 ? sc.fps : 24;
+        if (!render_scene_video_mp4(sc, out_video, vw, vh, frames, vfps, samples, bounces,
+                                    audio_path, aperture_ovr, focus_ovr, shutter_ovr))
             throw std::runtime_error("Failed to render animated scene MP4: " + out_video);
         out << ",\n  \"video\": {\"path\": \"" << json_escape(out_video) << "\", \"width\": " << vw
             << ", \"height\": " << vh << ", \"frames\": " << frames << ", \"fps\": " << vfps
+            << ", \"audio_muxed\": " << (!audio_path.empty() ? "true" : "false")
             << ", \"bytes\": " << file_size(out_video) << ", \"render_ms\": " << (now_ms() - t_r) << "}";
     }
 
@@ -304,18 +431,21 @@ int main(int argc, char** argv) {
     bool do_ground = false;
     bool do_topology = false;
     bool do_collisions = false;
+    bool do_physics = false;
     bool do_denoise = true;
     bool wireframe = false;
     bool do_benchmark = false;
 
     std::string out_glb, out_stl, out_obj, out_kineta, out_preview, out_render, out_thumb, out_video;
+    std::string events_json, audio_path;
     std::string preset = "youtube";
     std::string title = "AXM-BLENDER 3D";
     std::string subtitle = "ZERO-GPU STUDIO ENGINE";
-    std::string badge = "V3.0";
+    std::string badge = "V4.0";
 
     int width = 320, height = 240, samples = 8, bounces = 4, frames = 48, fps = 24;
-    bool custom_size = false;
+    bool custom_size = false, custom_fps = false, custom_frames = false;
+    float aperture_ovr = -1.0f, focus_ovr = -1.0f, shutter_ovr = -1.0f;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -333,6 +463,12 @@ int main(int argc, char** argv) {
             else if (arg == "--ground") do_ground = true;
             else if (arg == "--topology") do_topology = true;
             else if (arg == "--check-collisions") do_collisions = true;
+            else if (arg == "--simulate-physics") do_physics = true;
+            else if (arg == "--events-json") events_json = need("--events-json");
+            else if (arg == "--audio") audio_path = need("--audio");
+            else if (arg == "--aperture") aperture_ovr = std::max(0.0f, std::stof(need("--aperture")));
+            else if (arg == "--focus-dist") focus_ovr = std::max(0.1f, std::stof(need("--focus-dist")));
+            else if (arg == "--shutter") shutter_ovr = std::max(0.0f, std::stof(need("--shutter")));
             else if (arg == "--no-denoise") do_denoise = false;
             else if (arg == "--denoise") do_denoise = true;
             else if (arg == "--wireframe") wireframe = true;
@@ -353,8 +489,8 @@ int main(int argc, char** argv) {
             else if (arg == "--height") { height = std::stoi(need("--height")); custom_size = true; }
             else if (arg == "--samples" || arg == "--spp") samples = std::stoi(need("--samples"));
             else if (arg == "--bounces") bounces = std::stoi(need("--bounces"));
-            else if (arg == "--frames") frames = std::stoi(need("--frames"));
-            else if (arg == "--fps") fps = std::stoi(need("--fps"));
+            else if (arg == "--frames") { frames = std::stoi(need("--frames")); custom_frames = true; }
+            else if (arg == "--fps") { fps = std::stoi(need("--fps")); custom_fps = true; }
             else if (arg == "--help" || arg == "-h") { print_usage(); return 0; }
             else throw std::runtime_error("Unknown argument: " + arg);
         } catch (const std::exception& e) {
@@ -367,8 +503,9 @@ int main(int argc, char** argv) {
 
     try {
         if (!scene_path.empty()) {
-            return run_scene_mode(scene_path, do_collisions, eval_time, out_glb, out_preview, out_render,
-                                  out_video, width, height, custom_size, samples, bounces, frames, fps, do_denoise, t_total);
+            return run_scene_mode(scene_path, do_collisions, do_physics, eval_time, out_glb, out_preview, out_render,
+                                  out_video, events_json, audio_path, width, height, custom_size, samples, bounces,
+                                  frames, fps, custom_fps, custom_frames, do_denoise, aperture_ovr, focus_ovr, shutter_ovr, t_total);
         }
 
         Mesh m;
@@ -454,8 +591,10 @@ int main(int argc, char** argv) {
             Vec3 ctr = m.bounds.center();
             float dist = std::max(1.0f, length(m.bounds.extent())) * 1.55f;
             Camera cam;
+            float ap = (aperture_ovr >= 0.0f) ? aperture_ovr : 0.0f;
+            float fd = (focus_ovr > 0.0f) ? focus_ovr : -1.0f;
             cam.look_at(ctr + Vec3(dist * 0.72f, dist * 0.56f, dist * 0.72f), ctr, {0, 1, 0}, 38.0f,
-                        static_cast<float>(rw) / static_cast<float>(rh));
+                        static_cast<float>(rw) / static_cast<float>(rh), ap, fd);
             RenderSettings rs{rw, rh, samples, bounces, wireframe, do_denoise, 1.0f};
             auto rgb = render_view_rgb(bvh, m.mat, cam, rs);
             if (!write_png(out_render, rw, rh, 3, rgb.data()))

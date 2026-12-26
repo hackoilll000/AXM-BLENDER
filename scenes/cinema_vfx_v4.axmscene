@@ -1,0 +1,225 @@
+{
+  "name": "Cinema_VFX_Showcase_v4",
+  "fps": 30,
+  "duration": 2.0,
+  "floor_y": 0.0,
+  "show_floor": true,
+  "floor_color": [0.09, 0.10, 0.13],
+  "physics": {
+    "enabled": true,
+    "gravity": [0.0, -32.0, 0.0],
+    "substeps": 8
+  },
+  "fog": {
+    "enabled": true,
+    "density": 0.0045,
+    "color": [0.05, 0.07, 0.11],
+    "anisotropy": 0.72,
+    "height_falloff": 0.018,
+    "scatter_albedo": [0.95, 0.88, 0.78],
+    "volumetric_steps": 10
+  },
+  "camera": {
+    "eye": [58, 30, 68],
+    "target": [0, 11, 0],
+    "up": [0, 1, 0],
+    "fov": 38.0,
+    "aperture": 0.55,
+    "focus_distance": 92.0,
+    "shutter_open": -0.010,
+    "shutter_close": 0.010,
+    "anim": {
+      "eye": [
+        {"t": 0.0, "v": [62, 32, 70], "ease": "ease_in_out"},
+        {"t": 2.0, "v": [46, 26, 76], "ease": "ease_in_out"}
+      ]
+    }
+  },
+  "lights": [
+    {
+      "name": "GodRaySpot",
+      "type": "spot",
+      "pos": [-34, 54, -22],
+      "dir": [0.52, -0.78, 0.35],
+      "color": [1.0, 0.86, 0.62],
+      "intensity": 28.0,
+      "spot_angle": 42.0
+    },
+    {
+      "name": "CoolRim",
+      "type": "area_rect",
+      "pos": [44, 38, -32],
+      "dir": [-0.65, -0.45, 0.60],
+      "color": [0.42, 0.74, 1.0],
+      "intensity": 8.0,
+      "width": 24,
+      "height": 20
+    },
+    {
+      "name": "StudioAmbient",
+      "type": "studio_hdri",
+      "color": [0.88, 0.92, 1.0],
+      "intensity": 0.55
+    }
+  ],
+  "objects": [
+    {
+      "name": "ShatterCrate",
+      "dsl": "box(10, 10, 10) |> bevel(0.8, 2, edges(all))",
+      "pos": [-4, 24, 2],
+      "rot": [18, 28, 12],
+      "material": {
+        "albedo": [0.86, 0.88, 0.94],
+        "metallic": 0.05,
+        "roughness": 0.08,
+        "transmission": 0.78,
+        "ior": 1.52
+      },
+      "fracture": {"pieces": 6, "seed": 42},
+      "rigid_body": {
+        "enabled": true,
+        "mass": 3.0,
+        "restitution": 0.45,
+        "friction": 0.55,
+        "shatter_on_impact": true,
+        "impact_shatter_speed": 6.0
+      }
+    },
+    {
+      "name": "ChromeSphere",
+      "dsl": "sphere(4.5, 28, 18)",
+      "pos": [14, 28, 4],
+      "material": {
+        "albedo": [0.95, 0.68, 0.28],
+        "metallic": 0.96,
+        "roughness": 0.10,
+        "clearcoat": 0.8
+      },
+      "rigid_body": {
+        "enabled": true,
+        "mass": 2.0,
+        "restitution": 0.72,
+        "friction": 0.3,
+        "collider": "sphere",
+        "velocity": [-3.0, 0.0, -1.5]
+      }
+    },
+    {
+      "name": "JadeCrystalSSS",
+      "dsl": "cone(5.5, 1.2, 22, 16) |> bevel(0.5, 2, edges(all))",
+      "ground": true,
+      "pos": [-19, 0, -6],
+      "material": {
+        "albedo": [0.16, 0.68, 0.48],
+        "metallic": 0.0,
+        "roughness": 0.22,
+        "subsurface": 0.78,
+        "subsurface_color": [0.32, 1.0, 0.62]
+      },
+      "rigid_body": {
+        "enabled": true,
+        "mass": 0.0
+      }
+    },
+    {
+      "name": "FlagBanner",
+      "dsl": "box(1, 1, 1)",
+      "pos": [20, 18, -14],
+      "material": {
+        "albedo": [1.0, 1.0, 1.0],
+        "metallic": 0.08,
+        "roughness": 0.55,
+        "albedo_map": "scenes/banner_tex.png"
+      },
+      "cloth_sim": {
+        "enabled": true,
+        "cols": 14,
+        "rows": 10,
+        "width": 16.0,
+        "height": 11.0,
+        "pin_mode": "left",
+        "wind": [16.0, 2.0, 5.0],
+        "wind_turbulence": 7.5
+      }
+    },
+    {
+      "name": "FlagPole",
+      "dsl": "cylinder(0.65, 25, 16)",
+      "ground": true,
+      "pos": [12, 0, -14],
+      "material": {
+        "albedo": [0.65, 0.68, 0.75],
+        "metallic": 0.9,
+        "roughness": 0.25
+      }
+    },
+    {
+      "name": "IK_UpperArm",
+      "dsl": "box(2.2, 11, 2.2) |> move(0, 5.5, 0)",
+      "pos": [-22, 0, 14],
+      "material": {
+        "albedo": [0.92, 0.42, 0.14],
+        "metallic": 0.75,
+        "roughness": 0.28
+      }
+    },
+    {
+      "name": "IK_ForeArm",
+      "dsl": "box(1.7, 10, 1.7) |> move(0, 5.0, 0)",
+      "pos": [-22, 11, 14],
+      "material": {
+        "albedo": [0.22, 0.25, 0.30],
+        "metallic": 0.85,
+        "roughness": 0.24
+      }
+    },
+    {
+      "name": "BeaconEmitterCore",
+      "dsl": "sphere(2.0, 16, 12)",
+      "pos": [0, 3, -18],
+      "material": {
+        "albedo": [1.0, 0.6, 0.15],
+        "emission": [1.0, 0.55, 0.12],
+        "emission_strength": 6.5
+      }
+    }
+  ],
+  "particle_emitters": [
+    {
+      "name": "SparkFountain",
+      "enabled": true,
+      "origin": [0, 4.5, -18],
+      "emit_dir": [0, 1, 0],
+      "spread_deg": 28.0,
+      "speed_min": 14.0,
+      "speed_max": 28.0,
+      "rate": 110.0,
+      "lifetime": 0.9,
+      "gravity": [0, -18.0, 0],
+      "size_start": 1.35,
+      "size_end": 0.25,
+      "color_start": [1.0, 0.88, 0.42],
+      "color_end": [1.0, 0.22, 0.05],
+      "emission_start": 12.0,
+      "emission_end": 1.0
+    }
+  ],
+  "ik_chains": [
+    {
+      "name": "CraneIK",
+      "root_obj": "IK_UpperArm",
+      "mid_obj": "IK_ForeArm",
+      "root_pos": [-22, 1, 14],
+      "len1": 11.0,
+      "len2": 10.0,
+      "pole_pos": [-24, 16, 22],
+      "anim": {
+        "target": [
+          {"t": 0.0, "v": [-10, 12, 8], "ease": "ease_in_out"},
+          {"t": 1.0, "v": [-8, 17, 16], "ease": "ease_in_out"},
+          {"t": 2.0, "v": [-12, 9, 10], "ease": "ease_in_out"}
+        ]
+      }
+    }
+  ]
+}

@@ -18,11 +18,16 @@ struct Material {
     float clearcoat = 0.25f;
     float ior = 1.45f;
     float transmission = 0.0f;
+    float subsurface = 0.0f;
+    Vec3 subsurface_color{0.92f, 0.36f, 0.24f};
     Vec3 emission{0.0f, 0.0f, 0.0f};
     float emission_strength = 0.0f;
-    std::string texture = "none"; // none|wood|brushed_metal|carbon_fiber|marble|concrete|checker|noise_bump
+    std::string texture = "none"; // none|wood|brushed_metal|carbon_fiber|marble|concrete|checker|noise_bump|image
     float texture_scale = 1.0f;
     float bump_strength = 0.0f;
+    std::string albedo_map;
+    std::string normal_map;
+    std::string roughness_map;
 };
 
 struct TopologyReport {
@@ -45,6 +50,7 @@ struct Mesh {
     std::vector<Vec3> verts;
     std::vector<std::array<int, 3>> tris;
     std::vector<Vec3> face_normals;
+    std::vector<Vec2> uvs;
     Material mat;
     AABB bounds;
     std::string name = "AXM_Mesh";
@@ -73,6 +79,43 @@ struct Mesh {
                 face_normals[i] = normalize(cross(e1, e2));
             } else {
                 face_normals[i] = {0, 1, 0};
+            }
+        }
+    }
+
+    // Generate automatic box/triplanar or cylindrical UV coordinates when missing
+    void compute_auto_uv(const std::string& mode = "box") {
+        if (verts.empty()) return;
+        recompute_bounds_and_normals();
+        Vec3 ext = bounds.extent();
+        Vec3 ctr = bounds.center();
+        float inv_x = ext.x > 1e-5f ? 1.0f / ext.x : 1.0f;
+        float inv_y = ext.y > 1e-5f ? 1.0f / ext.y : 1.0f;
+        float inv_z = ext.z > 1e-5f ? 1.0f / ext.z : 1.0f;
+
+        std::vector<Vec3> vnorm(verts.size(), Vec3(0, 0, 0));
+        for (size_t i = 0; i < tris.size(); ++i) {
+            const auto& t = tris[i];
+            const Vec3& fn = face_normals[i];
+            vnorm[t[0]] += fn;
+            vnorm[t[1]] += fn;
+            vnorm[t[2]] += fn;
+        }
+
+        uvs.resize(verts.size());
+        for (size_t i = 0; i < verts.size(); ++i) {
+            const Vec3& p = verts[i];
+            if (mode == "cylindrical") {
+                float u = static_cast<float>(std::atan2(p.z - ctr.z, p.x - ctr.x) / (2.0 * PI) + 0.5);
+                float v = (p.y - bounds.bmin.y) * inv_y;
+                uvs[i] = {u, v};
+            } else {
+                Vec3 n = length_sq(vnorm[i]) > 1e-8f ? normalize(vnorm[i]) : Vec3(0, 1, 0);
+                float ax = std::fabs(n.x), ay = std::fabs(n.y), az = std::fabs(n.z);
+                Vec3 rel = p - bounds.bmin;
+                if (ay >= ax && ay >= az) uvs[i] = {rel.x * inv_x, rel.z * inv_z};
+                else if (ax >= az) uvs[i] = {rel.z * inv_z, rel.y * inv_y};
+                else uvs[i] = {rel.x * inv_x, rel.y * inv_y};
             }
         }
     }

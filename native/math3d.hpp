@@ -14,6 +14,10 @@ struct Vec2 {
     float x = 0.0f, y = 0.0f;
 };
 
+struct Vec4 {
+    float x = 0.0f, y = 0.0f, z = 0.0f, w = 1.0f;
+};
+
 struct Vec3 {
     float x = 0.0f, y = 0.0f, z = 0.0f;
     Vec3() = default;
@@ -25,6 +29,7 @@ struct Vec3 {
     Vec3 operator*(const Vec3& b) const { return {x * b.x, y * b.y, z * b.z}; }
     Vec3 operator/(float s) const { float inv = 1.0f / s; return {x * inv, y * inv, z * inv}; }
     Vec3& operator+=(const Vec3& b) { x += b.x; y += b.y; z += b.z; return *this; }
+    Vec3& operator-=(const Vec3& b) { x -= b.x; y -= b.y; z -= b.z; return *this; }
     Vec3& operator*=(float s) { x *= s; y *= s; z *= s; return *this; }
     Vec3& operator*=(const Vec3& b) { x *= b.x; y *= b.y; z *= b.z; return *this; }
     float& operator[](int i) { return i == 0 ? x : (i == 1 ? y : z); }
@@ -221,9 +226,52 @@ inline Vec3 rotate_euler_deg(const Vec3& p, const Vec3& deg) {
     return {b.x * cz - b.y * sz, b.x * sz + b.y * cz, b.z};
 }
 
-// Quaternion for glTF 2.0 rotation export and smooth interpolation
+// Quaternion for glTF 2.0 rotation export, rigid-body physics, IK, and interpolation
 struct Quat {
     float x = 0.0f, y = 0.0f, z = 0.0f, w = 1.0f;
+
+    Quat normalized() const {
+        float l = std::sqrt(x * x + y * y + z * z + w * w);
+        if (l < 1e-12f) return {0, 0, 0, 1};
+        float inv = 1.0f / l;
+        return {x * inv, y * inv, z * inv, w * inv};
+    }
+
+    Quat operator*(const Quat& b) const {
+        return {
+            w * b.x + x * b.w + y * b.z - z * b.y,
+            w * b.y - x * b.z + y * b.w + z * b.x,
+            w * b.z + x * b.y - y * b.x + z * b.w,
+            w * b.w - x * b.x - y * b.y - z * b.z
+        };
+    }
+
+    Vec3 rotate_vec(const Vec3& v) const {
+        Vec3 qv(x, y, z);
+        Vec3 t = cross(qv, v) * 2.0f;
+        return v + t * w + cross(qv, t);
+    }
+
+    static Quat from_axis_angle(const Vec3& axis, float rad) {
+        Vec3 a = normalize(axis);
+        float h = rad * 0.5f;
+        float s = std::sin(h);
+        return Quat{a.x * s, a.y * s, a.z * s, std::cos(h)}.normalized();
+    }
+
+    static Quat from_to_rotation(const Vec3& from_v, const Vec3& to_v) {
+        Vec3 f = normalize(from_v);
+        Vec3 t = normalize(to_v);
+        float d = std::clamp(dot(f, t), -1.0f, 1.0f);
+        if (d > 0.99999f) return {0, 0, 0, 1};
+        if (d < -0.99999f) {
+            Vec3 ortho = std::fabs(f.x) < 0.8f ? Vec3(1, 0, 0) : Vec3(0, 1, 0);
+            Vec3 ax = normalize(cross(f, ortho));
+            return {ax.x, ax.y, ax.z, 0.0f};
+        }
+        Vec3 cr = cross(f, t);
+        return Quat{cr.x, cr.y, cr.z, 1.0f + d}.normalized();
+    }
 
     static Quat from_euler_deg(const Vec3& deg) {
         // Matches rotate_euler_deg order: Rz * Ry * Rx
@@ -233,22 +281,59 @@ struct Quat {
         float cx = std::cos(hx), sx = std::sin(hx);
         float cy = std::cos(hy), sy = std::sin(hy);
         float cz = std::cos(hz), sz = std::sin(hz);
-        // q = qz * qy * qx
         Quat qx{sx, 0, 0, cx};
         Quat qy{0, sy, 0, cy};
         Quat qz{0, 0, sz, cz};
-        auto mul = [](const Quat& a, const Quat& b) -> Quat {
-            return {
-                a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
-                a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
-                a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
-                a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z
-            };
-        };
-        Quat r = mul(mul(qz, qy), qx);
-        float l = std::sqrt(r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w);
-        if (l > 1e-12f) { r.x /= l; r.y /= l; r.z /= l; r.w /= l; }
-        return r;
+        return ((qz * qy) * qx).normalized();
+    }
+
+    // Extract XYZ Euler degrees matching Rz * Ry * Rx
+    Vec3 to_euler_deg() const {
+        Quat q = normalized();
+        float r00 = 1.0f - 2.0f * (q.y * q.y + q.z * q.z);
+        float r10 = 2.0f * (q.x * q.y + q.w * q.z);
+        float r20 = 2.0f * (q.x * q.z - q.w * q.y);
+        float r21 = 2.0f * (q.y * q.z + q.w * q.x);
+        float r22 = 1.0f - 2.0f * (q.x * q.x + q.y * q.y);
+
+        float rx = 0.0f, ry = 0.0f, rz = 0.0f;
+        float sy = -std::clamp(r20, -1.0f, 1.0f);
+        if (std::fabs(sy) < 0.99999f) {
+            ry = std::asin(sy);
+            rx = std::atan2(r21, r22);
+            rz = std::atan2(r10, r00);
+        } else {
+            ry = sy > 0 ? static_cast<float>(PI * 0.5) : static_cast<float>(-PI * 0.5);
+            float r01 = 2.0f * (q.x * q.y - q.w * q.z);
+            float r11 = 1.0f - 2.0f * (q.x * q.x + q.z * q.z);
+            rx = std::atan2(-r01, r11);
+            rz = 0.0f;
+        }
+        const float r2d = static_cast<float>(180.0 / PI);
+        return {rx * r2d, ry * r2d, rz * r2d};
+    }
+
+    static Quat slerp(const Quat& a, Quat b, float t) {
+        t = std::clamp(t, 0.0f, 1.0f);
+        float d = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+        if (d < 0.0f) {
+            d = -d;
+            b = {-b.x, -b.y, -b.z, -b.w};
+        }
+        if (d > 0.9995f) {
+            return Quat{a.x + t * (b.x - a.x), a.y + t * (b.y - a.y),
+                        a.z + t * (b.z - a.z), a.w + t * (b.w - a.w)}.normalized();
+        }
+        float theta = std::acos(std::clamp(d, -1.0f, 1.0f));
+        float s0 = std::sin((1.0f - t) * theta);
+        float s1 = std::sin(t * theta);
+        float inv = 1.0f / std::max(1e-6f, std::sin(theta));
+        return Quat{
+            (a.x * s0 + b.x * s1) * inv,
+            (a.y * s0 + b.y * s1) * inv,
+            (a.z * s0 + b.z * s1) * inv,
+            (a.w * s0 + b.w * s1) * inv
+        }.normalized();
     }
 };
 

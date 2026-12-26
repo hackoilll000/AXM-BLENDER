@@ -24,26 +24,64 @@ struct Camera {
     Vec3 lower_left;
     Vec3 horizontal;
     Vec3 vertical;
+    Vec3 lens_u{1, 0, 0};
+    Vec3 lens_v{0, 1, 0};
+    float lens_radius = 0.0f;
 
-    void look_at(const Vec3& eye, const Vec3& target, const Vec3& up, float fov_deg, float aspect) {
+    void look_at(const Vec3& eye, const Vec3& target, const Vec3& up, float fov_deg, float aspect,
+                 float aperture = 0.0f, float focus_dist = -1.0f) {
         origin = eye;
+        float dist = (focus_dist > 0.05f) ? focus_dist : std::max(0.1f, length(eye - target));
+        lens_radius = std::max(0.0f, aperture) * 0.5f;
+
         float theta = fov_deg * static_cast<float>(PI / 180.0);
         float h = std::tan(theta * 0.5f);
-        float vh = 2.0f * h;
+        float vh = 2.0f * h * dist;
         float vw = aspect * vh;
         Vec3 w = normalize(eye - target);
         Vec3 u = normalize(cross(up, w));
         Vec3 v = cross(w, u);
+        lens_u = u;
+        lens_v = v;
         horizontal = u * vw;
         vertical = v * vh;
-        lower_left = origin - horizontal * 0.5f - vertical * 0.5f - w;
+        lower_left = origin - horizontal * 0.5f - vertical * 0.5f - w * dist;
     }
 
     Ray get_ray(float s, float t) const {
         Vec3 dir = normalize(lower_left + horizontal * s + vertical * t - origin);
         return Ray(origin, dir);
     }
+
+    Ray get_ray(float s, float t, Rng& rng) const {
+        if (lens_radius <= 1e-5f) return get_ray(s, t);
+        // Concentric disk sampling for physical bokeh Depth of Field
+        float u1 = 2.0f * rng.next_f32() - 1.0f;
+        float u2 = 2.0f * rng.next_f32() - 1.0f;
+        float r = 0.0f, theta = 0.0f;
+        if (u1 != 0.0f || u2 != 0.0f) {
+            if (std::fabs(u1) > std::fabs(u2)) {
+                r = u1;
+                theta = static_cast<float>(PI * 0.25) * (u2 / u1);
+            } else {
+                r = u2;
+                theta = static_cast<float>(PI * 0.5) - static_cast<float>(PI * 0.25) * (u1 / u2);
+            }
+        }
+        Vec3 disk = lens_u * (r * std::cos(theta) * lens_radius) +
+                    lens_v * (r * std::sin(theta) * lens_radius);
+        Vec3 ro = origin + disk;
+        Vec3 focal_pt = lower_left + horizontal * s + vertical * t;
+        return Ray(ro, normalize(focal_pt - ro));
+    }
 };
+
+// Henyey-Greenstein phase function for anisotropic volumetric fog & god-rays
+inline float hg_phase(float cos_theta, float g) {
+    float g2 = g * g;
+    float denom = std::max(1e-4f, 1.0f + g2 - 2.0f * g * cos_theta);
+    return (1.0f - g2) / (4.0f * static_cast<float>(PI) * std::pow(denom, 1.5f));
+}
 
 struct RenderSettings {
     int width = 512;
@@ -372,7 +410,7 @@ inline std::vector<uint8_t> render_view_rgb(const BVH& bvh, const Material& mat,
             for (int s = 0; s < cfg.samples; ++s) {
                 float u = (x + rng.next_f32()) / static_cast<float>(w);
                 float v = 1.0f - (y + rng.next_f32()) / static_cast<float>(h);
-                Ray r = cam.get_ray(u, v);
+                Ray r = cam.get_ray(u, v, rng);
                 Vec3 sample = trace_path(r, bvh, mat, floor_y, cfg.max_bounces, cfg.wireframe, rng);
                 if (is_finite(sample)) {
                     // Clamp extreme fireflies

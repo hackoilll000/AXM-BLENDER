@@ -27,10 +27,13 @@ inline void weld_mesh(Mesh& m, double eps = 1e-4) {
         }
     };
 
+    bool has_uv = (m.uvs.size() == m.verts.size());
     std::unordered_map<Key, int, KeyHash> map;
     map.reserve(m.verts.size() * 2);
     std::vector<Vec3> new_verts;
+    std::vector<Vec2> new_uvs;
     new_verts.reserve(m.verts.size());
+    if (has_uv) new_uvs.reserve(m.verts.size());
     std::vector<int> remap(m.verts.size(), -1);
 
     for (size_t i = 0; i < m.verts.size(); ++i) {
@@ -64,6 +67,7 @@ inline void weld_mesh(Mesh& m, double eps = 1e-4) {
             if (id < 0) {
                 id = static_cast<int>(new_verts.size());
                 new_verts.push_back(v);
+                if (has_uv) new_uvs.push_back(m.uvs[i]);
                 map[key] = id;
             }
         }
@@ -125,12 +129,15 @@ inline void weld_mesh(Mesh& m, double eps = 1e-4) {
     // Compact unused vertices
     std::vector<int> used(new_verts.size(), -1);
     std::vector<Vec3> final_verts;
+    std::vector<Vec2> final_uvs;
     final_verts.reserve(new_verts.size());
+    if (has_uv) final_uvs.reserve(new_uvs.size());
     for (auto& t : cleaned) {
         for (int k = 0; k < 3; ++k) {
             if (used[t[k]] < 0) {
                 used[t[k]] = static_cast<int>(final_verts.size());
                 final_verts.push_back(new_verts[t[k]]);
+                if (has_uv) final_uvs.push_back(new_uvs[t[k]]);
             }
             t[k] = used[t[k]];
         }
@@ -138,6 +145,8 @@ inline void weld_mesh(Mesh& m, double eps = 1e-4) {
 
     m.verts = std::move(final_verts);
     m.tris = std::move(cleaned);
+    if (has_uv) m.uvs = std::move(final_uvs);
+    else m.uvs.clear();
     m.recompute_bounds_and_normals();
 }
 

@@ -1,15 +1,16 @@
-# AXM-BLENDER v3.0 LLM & Agent Reference (`llms.txt`)
+# AXM-BLENDER v4.0 LLM & Agent Reference (`llms.txt`)
 
-AXM-BLENDER v3.0 combines a zero-GPU C++20 native CAD + TLAS/BLAS CPU path-tracing engine (`./axm-blender-cli`), a 9-tool MCP server (`mcp/axm_mcp.ts`), AXM-LANG v4.1 modules (`axm-blender/`), and a React + Three.js web studio (`src/`).
+AXM-BLENDER v4.0 combines a zero-GPU C++20 native CAD + deterministic physics/VFX + TLAS/BLAS cinema path-tracing engine (`./axm-blender-cli`, 787 KiB, < 4 ms cold start), a 12-tool MCP server (`mcp/axm_mcp.ts`), AXM-LANG v4.1 modules (`axm-blender/`), and a React + Three.js sculpting & studio workbench (`src/`).
 
 ## Native Engine Headers (`native/`)
-- `native/math3d.hpp`: Vec2, Vec3, Vec3d, Quat, Mat4 (row-major TRS, inverse, normal matrix), Ray, AABB, orthonormal basis helpers.
-- `native/mesh.hpp`: Mesh, Material (PBR metallic/roughness/IOR/transmission/clearcoat/emission + 3D procedural texture params), half-edge/edge-hash manifold & watertightness validator (`check_topology`).
+- `native/math3d.hpp`: Vec2, Vec3, Vec4, Vec3d, Quat (Euler/SLERP/axis-angle/vector rotation), Mat4 (row-major TRS, inverse, normal matrix), Ray, AABB.
+- `native/mesh.hpp`: Mesh (with `uvs`, `compute_auto_uv`), Material (PBR metallic/roughness/IOR/transmission/clearcoat/emission, SSS `subsurface`/`subsurface_color`, texture maps `albedo_map`/`normal_map`/`roughness_map`), half-edge manifold & watertightness validator (`check_topology`).
 - `native/geometry.hpp`: Watertight primitives (`make_box`, `make_cylinder`, `make_sphere`, `make_cone`, `make_torus`), `apply_bevel`, `apply_shell`, `apply_array_linear/radial`, exact triangle-triangle BSP CSG (`csg_union`, `csg_subtract`, `csg_intersect`).
-- `native/cad_ops.hpp`: `make_extrude` (ear-clipping polygon solid), `make_revolve` (full/partial lathe), `make_sweep` (Catmull-Rom + Bishop parallel transport), `apply_subdivide` (Loop 1->4), `apply_hollow`, `apply_chamfer`, `apply_mirror`.
-- `native/dsl.hpp`: Forma-style Pipe DSL (`|>`) supporting primitives, CAD ops, booleans, transforms, and PBR materials.
-- `native/bvh.hpp`: Binned SAH flat-array BVH (`BVH`) with iterative ray and shadow traversal.
-- `native/anim.hpp`: Keyframe evaluator (`linear`, `ease_in_out`, `cubic_bezier`, `spring`) for object TRS/emission and camera tracks.
-- `native/scene.hpp` & `native/scene_json.hpp`: Multi-object parent-child scene graph, 3D procedural PBR textures + bump mapping, custom lights, fog, TLAS+BLAS tracing, and animated interpenetration collision checker (`check_scene_collisions`).
-- `native/pathtracer.hpp` & `native/scene_renderer.hpp`: Multi-sample multi-bounce PBR path tracer, G-buffer edge-preserving A-Trous denoiser, 2x2 preview grids, 2D+3D thumbnails, and direct `ffmpeg` (`fork`/`execvp`) MP4 export.
-- `native/exporters.hpp`: Real binary glTF 2.0 (`.glb`, single-mesh and hierarchical animated multi-material scene), binary `.stl`, `.obj` + `.mtl`, and KINETA v1.0 `.kineta.json`.
+- `native/cad_ops.hpp`: `make_extrude`, `make_revolve`, `make_sweep`, `apply_subdivide`, `apply_hollow`, `apply_chamfer`, `apply_mirror`, `clip_mesh_by_plane`, and watertight Voronoi `fracture_mesh` / `apply_fracture`.
+- `native/importers.hpp`: Zero-dependency `.obj`, binary/ASCII `.stl`, and `.glb` (glTF 2.0) mesh importers (`import_model_file`).
+- `native/textures.hpp` & `native/stb_image.h`: Real PNG/JPG/BMP/TGA/HDR texture + equirectangular HDRI loader (`TextureCache`) with bilinear UV sampling and tangent-free bump normal perturbation.
+- `native/dsl.hpp`: Forma-style Pipe DSL (`|>`) supporting primitives, CAD ops, `import("path")`, `fracture(...)`, `subsurface(...)`, `auto_uv(...)`, booleans, transforms, and PBR materials.
+- `native/physics.hpp`: Deterministic rigid-body dynamics (`mass=0` static vs dynamic sphere/OBB/floor impulse solver), `shatter_on_impact` shard activation, PBD cloth spring-grid solver (`simulate_cloth_pbd`), and particle VFX emitter (`simulate_scene_physics_and_vfx`).
+- `native/anim.hpp`: Keyframe evaluator (`linear`, `ease_in_out`, `cubic_bezier`, `spring`) plus analytical 2-bone IK solver (`solve_two_bone_ik` with pole vector).
+- `native/scene.hpp`, `native/pathtracer.hpp`, `native/scene_renderer.hpp`: TLAS+BLAS path tracer with thin-lens DoF, lock-free OpenMP motion-blur shutter slicing (`SceneSlice`), ray-marched Henyey-Greenstein volumetric god-rays, SSS shading, A-Trous wavelet denoiser, and direct `ffmpeg` (`libx264 -crf 17` + optional `-c:a aac`) MP4 muxing.
+- `native/exporters.hpp`: Binary glTF 2.0 (`.glb`), binary `.stl`, `.obj` + `.mtl`, and KINETA v1.0 `.kineta.json`.

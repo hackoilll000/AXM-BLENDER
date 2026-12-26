@@ -491,6 +491,266 @@ inline Mesh apply_mirror(const Mesh& m, const std::string& axis = "x") {
     return out;
 }
 
+// 8. Exact Half-Space Plane Clip + Ear-Clipped Capping (keeps dot(p, n) <= d, produces watertight mesh)
+inline Mesh clip_mesh_by_plane(const Mesh& input, const Vec3& plane_n_in, float plane_d) {
+    if (input.verts.empty() || input.tris.empty()) return Mesh{};
+    Vec3d n_d = normalize(Vec3d(plane_n_in));
+    double d_plane = static_cast<double>(plane_d);
+
+    // Compute signed vertex distances and perturb tiny zeros so cuts never graze vertices ambiguously
+    size_t V = input.verts.size();
+    std::vector<double> sd(V);
+    int in_count = 0;
+    for (size_t i = 0; i < V; ++i) {
+        double s = dot(Vec3d(input.verts[i]), n_d) - d_plane;
+        if (std::fabs(s) < 1e-6) s = (s >= 0.0) ? 1e-6 : -1e-6;
+        sd[i] = s;
+        if (s <= 0.0) in_count++;
+    }
+    if (in_count == 0) return Mesh{};
+    if (in_count == static_cast<int>(V)) {
+        Mesh copy = input;
+        copy.recompute_bounds_and_normals();
+        return copy;
+    }
+
+    Mesh out;
+    out.mat = input.mat;
+    out.name = input.name;
+    bool has_uv = (input.uvs.size() == input.verts.size());
+
+    std::vector<int> old_to_new(V, -1);
+    auto add_orig = [&](int ov) -> int {
+        if (old_to_new[ov] >= 0) return old_to_new[ov];
+        int nid = static_cast<int>(out.verts.size());
+        out.verts.push_back(input.verts[ov]);
+        if (has_uv) out.uvs.push_back(input.uvs[ov]);
+        old_to_new[ov] = nid;
+        return nid;
+    };
+
+    std::unordered_map<uint64_t, int> edge_inter;
+    auto edge_key = [](int a, int b) -> uint64_t {
+        uint32_t u = static_cast<uint32_t>(std::min(a, b));
+        uint32_t v = static_cast<uint32_t>(std::max(a, b));
+        return (static_cast<uint64_t>(u) << 32) | static_cast<uint64_t>(v);
+    };
+    auto intersect_edge = [&](int u, int v) -> int {
+        uint64_t k = edge_key(u, v);
+        auto it = edge_inter.find(k);
+        if (it != edge_inter.end()) return it->second;
+        double su = sd[u], sv = sd[v];
+        double denom = sv - su;
+        double t = std::fabs(denom) > 1e-12 ? (-su / denom) : 0.5;
+        t = std::clamp(t, 0.0, 1.0);
+        Vec3d pu(input.verts[u]), pv(input.verts[v]);
+        Vec3 p = lerp(pu, pv, t).to_f();
+        int nid = static_cast<int>(out.verts.size());
+        out.verts.push_back(p);
+        if (has_uv) {
+            Vec2 uva = input.uvs[u], uvb = input.uvs[v];
+            out.uvs.push_back({static_cast<float>(uva.x + (uvb.x - uva.x) * t),
+                               static_cast<float>(uva.y + (uvb.y - uva.y) * t)});
+        }
+        edge_inter[k] = nid;
+        return nid;
+    };
+
+    // Cap boundary directed edges (u -> v) paired opposite to open half-edges along cut plane
+    std::vector<std::pair<int, int>> cap_edges;
+
+    for (const auto& t : input.tris) {
+        int v[3] = {t[0], t[1], t[2]};
+        bool in[3] = {sd[v[0]] <= 0.0, sd[v[1]] <= 0.0, sd[v[2]] <= 0.0};
+        int cnt = (in[0] ? 1 : 0) + (in[1] ? 1 : 0) + (in[2] ? 1 : 0);
+        if (cnt == 0) continue;
+        if (cnt == 3) {
+            out.tris.push_back({add_orig(v[0]), add_orig(v[1]), add_orig(v[2])});
+            continue;
+        }
+        // Rotate triangle cyclically so the lone vertex is at idx 0
+        int rot = 0;
+        if (cnt == 1) {
+            rot = in[0] ? 0 : (in[1] ? 1 : 2);
+            int a = v[rot], b = v[(rot + 1) % 3], c = v[(rot + 2) % 3];
+            int na = add_orig(a);
+            int nab = intersect_edge(a, b);
+            int nac = intersect_edge(a, c);
+            out.tris.push_back({na, nab, nac});
+            if (nab != nac) cap_edges.push_back({nac, nab});
+        } else { // cnt == 2: rotate so the lone OUT vertex is at index 2 (c)
+            int out_i = !in[0] ? 0 : (!in[1] ? 1 : 2);
+            int a = v[(out_i + 1) % 3];
+            int b = v[(out_i + 2) % 3];
+            int c = v[out_i];
+            int na = add_orig(a);
+            int nb = add_orig(b);
+            int nac = intersect_edge(a, c);
+            int nbc = intersect_edge(b, c);
+            out.tris.push_back({na, nb, nbc});
+            out.tris.push_back({na, nbc, nac});
+            if (nac != nbc) cap_edges.push_back({nac, nbc});
+        }
+    }
+
+    if (!out.tris.empty() && cap_edges.size() >= 3) {
+        // Build right-handed ONB (u_ax x v_ax = +n) on cut plane
+        Vec3 n = normalize(plane_n_in);
+        Vec3 u_ax, v_ax;
+        build_onb(n, u_ax, v_ax);
+        if (dot(cross(u_ax, v_ax), n) < 0.0f) v_ax = -v_ax;
+
+        // Chain directed cap edges into closed loops
+        std::unordered_map<int, std::vector<int>> adj;
+        for (const auto& e : cap_edges) adj[e.first].push_back(e.second);
+
+        std::unordered_map<uint64_t, bool> used_edge;
+        auto dkey = [](int a, int b) -> uint64_t {
+            return (static_cast<uint64_t>(static_cast<uint32_t>(a)) << 32) | static_cast<uint32_t>(b);
+        };
+
+        struct CapLoop { std::vector<int> vids; std::vector<Vec2> pts; double area; };
+        std::vector<CapLoop> loops;
+
+        for (const auto& e0 : cap_edges) {
+            if (used_edge[dkey(e0.first, e0.second)]) continue;
+            CapLoop lp;
+            int start = e0.first;
+            int curr = e0.first;
+            int next = e0.second;
+            int guard = static_cast<int>(cap_edges.size()) + 4;
+            while (guard-- > 0) {
+                used_edge[dkey(curr, next)] = true;
+                lp.vids.push_back(curr);
+                const Vec3& p = out.verts[curr];
+                lp.pts.push_back({dot(p, u_ax), dot(p, v_ax)});
+                if (next == start) break;
+                curr = next;
+                const auto& cands = adj[curr];
+                int picked = -1;
+                for (int nx : cands) {
+                    if (!used_edge[dkey(curr, nx)]) { picked = nx; break; }
+                }
+                if (picked < 0) break;
+                next = picked;
+            }
+            if (lp.vids.size() >= 3) {
+                lp.area = cad_detail::poly_signed_area_2d(lp.pts);
+                loops.push_back(std::move(lp));
+            }
+        }
+
+        for (auto& lp : loops) {
+            if (lp.area > 1e-8) {
+                auto ctris = cad_detail::ear_clip_ccw(lp.pts);
+                for (const auto& ct : ctris) {
+                    int i0 = lp.vids[ct[0]], i1 = lp.vids[ct[1]], i2 = lp.vids[ct[2]];
+                    if (i0 != i1 && i1 != i2 && i2 != i0) out.tris.push_back({i0, i1, i2});
+                }
+            } else if (lp.area < -1e-8) {
+                // Reverse interior hole/reversed loop for ear clipping, then flip tri winding to preserve directed boundary
+                std::vector<Vec2> rev_pts = lp.pts;
+                std::vector<int> rev_vids = lp.vids;
+                std::reverse(rev_pts.begin(), rev_pts.end());
+                std::reverse(rev_vids.begin(), rev_vids.end());
+                auto ctris = cad_detail::ear_clip_ccw(rev_pts);
+                for (const auto& ct : ctris) {
+                    int i0 = rev_vids[ct[0]], i1 = rev_vids[ct[1]], i2 = rev_vids[ct[2]];
+                    if (i0 != i1 && i1 != i2 && i2 != i0) out.tris.push_back({i0, i2, i1});
+                }
+            }
+        }
+    }
+
+    weld_mesh(out, 1e-5);
+    if (has_uv && out.uvs.size() != out.verts.size()) out.compute_auto_uv("box");
+    out.ensure_outward_winding();
+    out.recompute_bounds_and_normals();
+    return out;
+}
+
+// 9. Voronoi-style / Half-Space Binary Partition Mesh Shatter into N Watertight Shards
+inline std::vector<Mesh> fracture_mesh(const Mesh& input, int pieces = 6, uint32_t seed = 42u) {
+    pieces = std::clamp(pieces, 2, 32);
+    Mesh base = input;
+    base.recompute_bounds_and_normals();
+    std::vector<Mesh> shards;
+    shards.push_back(std::move(base));
+
+    Rng rng(static_cast<uint64_t>(seed) * 0x9E3779B97F4A7C15ULL + 12345ULL, 7ULL);
+    int attempts = 0;
+    while (static_cast<int>(shards.size()) < pieces && attempts < pieces * 8) {
+        attempts++;
+        // Pick largest shard by bounding box diagonal
+        int best_idx = 0;
+        float best_diag = -1.0f;
+        for (int i = 0; i < static_cast<int>(shards.size()); ++i) {
+            float d = length(shards[i].bounds.extent());
+            if (d > best_diag) {
+                best_diag = d;
+                best_idx = i;
+            }
+        }
+        if (best_diag < 1e-4f) break;
+
+        Mesh target = shards[best_idx];
+        Vec3 ctr = target.bounds.center();
+        Vec3 ext = target.bounds.extent();
+
+        // Random cutting plane biased slightly perpendicular to longest axis
+        int max_ax = target.bounds.longest_axis();
+        Vec3 rnd_dir(
+            (rng.next_f32() - 0.5f) * 1.6f + (max_ax == 0 ? 1.1f : 0.0f),
+            (rng.next_f32() - 0.5f) * 1.6f + (max_ax == 1 ? 1.1f : 0.0f),
+            (rng.next_f32() - 0.5f) * 1.6f + (max_ax == 2 ? 1.1f : 0.0f)
+        );
+        Vec3 n = normalize(rnd_dir);
+        float offset = (rng.next_f32() - 0.5f) * 0.28f * std::max({ext.x, ext.y, ext.z});
+        Vec3 pt = ctr + n * offset;
+        float d = dot(pt, n);
+
+        Mesh left = clip_mesh_by_plane(target, n, d);
+        Mesh right = clip_mesh_by_plane(target, -n, -d);
+
+        if (left.tris.size() >= 4 && right.tris.size() >= 4) {
+            TopologyReport tl = check_topology(left);
+            TopologyReport tr = check_topology(right);
+            if (tl.is_watertight && tr.is_watertight) {
+                left.name = input.name + "_Shard_" + std::to_string(shards.size());
+                right.name = input.name + "_Shard_" + std::to_string(shards.size() + 1);
+                shards[best_idx] = std::move(left);
+                shards.push_back(std::move(right));
+                continue;
+            }
+        }
+    }
+
+    for (size_t i = 0; i < shards.size(); ++i) {
+        shards[i].mat = input.mat;
+        shards[i].name = input.name + "_Shard_" + std::to_string(i);
+        shards[i].recompute_bounds_and_normals();
+    }
+    return shards;
+}
+
+// Combined fractured solid (merges N watertight fracture shards slightly separated so DSL inspection / export works)
+inline Mesh apply_fracture(const Mesh& input, int pieces = 6, uint32_t seed = 42u, float gap_scale = 0.03f) {
+    auto shards = fracture_mesh(input, pieces, seed);
+    if (shards.size() <= 1) return input;
+    Vec3 ctr = input.bounds.center();
+    float diag = std::max(0.5f, length(input.bounds.extent()));
+    for (auto& s : shards) {
+        Vec3 sctr = s.bounds.center();
+        Vec3 dir = length_sq(sctr - ctr) > 1e-6f ? normalize(sctr - ctr) : Vec3(0, 1, 0);
+        s.move(dir.x * diag * gap_scale, dir.y * diag * gap_scale, dir.z * diag * gap_scale);
+    }
+    Mesh merged = merge_meshes(shards);
+    merged.mat = input.mat;
+    merged.name = input.name + "_Fractured";
+    merged.recompute_bounds_and_normals();
+    return merged;
+}
+
 } // namespace axm
 
 #endif
