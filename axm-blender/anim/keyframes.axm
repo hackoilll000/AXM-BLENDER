@@ -1,0 +1,60 @@
+// AXM-BLENDER Keyframes & F-Curve Evaluator (`anim/keyframes.axm`)
+// Strict AXM v4.1 syntax: let, let mut, fn name(...) -> ret, struct, @fast, require.
+
+struct Keyframe {
+    frame: i32,
+    value: f32,
+    interp: i32, // 0=Constant, 1=Linear, 2=Bezier
+    handle_l: Vec2,
+    handle_r: Vec2
+}
+
+struct FCurve {
+    keyframes: [Keyframe],
+    key_count: i32
+}
+
+@fast
+fn fcurve_new(capacity: i32) -> FCurve {
+    return FCurve {
+        keyframes: alloc_f32(capacity as i64 * 6i64) as [Keyframe],
+        key_count: 0
+    };
+}
+
+@fast
+fn fcurve_evaluate(fc: FCurve, current_frame: f32) -> f32 {
+    if fc.key_count <= 0 {
+        return 0.0f32;
+    }
+    if current_frame <= fc.keyframes[0].frame as f32 {
+        return fc.keyframes[0].value;
+    }
+    let last_idx = fc.key_count - 1;
+    if current_frame >= fc.keyframes[last_idx].frame as f32 {
+        return fc.keyframes[last_idx].value;
+    }
+
+    let mut i: i32 = 0;
+    while i < fc.key_count - 1 {
+        let k0 = fc.keyframes[i];
+        let k1 = fc.keyframes[i + 1];
+        let f0 = k0.frame as f32;
+        let f1 = k1.frame as f32;
+
+        if current_frame >= f0 && current_frame <= f1 {
+            let t = (current_frame - f0) / (f1 - f0);
+            if k0.interp == 0 {
+                return k0.value; // Constant
+            } else if k0.interp == 1 {
+                return k0.value + (k1.value - k0.value) * t; // Linear
+            } else {
+                // Cubic Bezier ease-in/out interpolation via cubic hermite approximation
+                let smooth_t = t * t * (3.0f32 - 2.0f32 * t);
+                return k0.value + (k1.value - k0.value) * smooth_t;
+            }
+        }
+        i = i + 1;
+    }
+    return fc.keyframes[0].value;
+}

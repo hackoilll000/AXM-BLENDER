@@ -1,0 +1,50 @@
+// Phase 0 Verification Test Program
+// Tests sin/cos trig builtins, fs_write_u8, and math operations.
+
+fn main() -> i32 {
+    io.print("[Phase 0] Starting test: 256x256 Gradient PPM Image Generation...");
+    let width: i32 = 256;
+    let height: i32 = 256;
+    let size: i64 = (width * height * 3) as i64;
+    let mut buf: [u8] = alloc_u8(size);
+
+    let mut idx: i64 = 0i64;
+    let mut y: i32 = 0;
+    while y < height {
+        let mut x: i32 = 0;
+        while x < width {
+            let fx: f32 = (x as f32) / 255.0f32;
+            let fy: f32 = (y as f32) / 255.0f32;
+            let r_f: f32 = sin(fx * 3.14159f32) * 255.0f32;
+            let g_f: f32 = cos(fy * 3.14159f32) * 255.0f32;
+            let b_f: f32 = sin((fx + fy) * 1.57079f32) * 255.0f32;
+
+            buf[idx] = r_f as u8;
+            buf[idx + 1i64] = g_f as u8;
+            buf[idx + 2i64] = b_f as u8;
+
+            idx = idx + 3i64;
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+
+    let header: str = "P6\n256 256\n255\n";
+    let res: i32 = fs_write_str("gradient_test.ppm", header);
+    if res != 0 {
+        io.print("[Phase 0] Error writing PPM header");
+        defer free_buf(buf);
+        return 1;
+    }
+
+    let write_res: i32 = fs_write_u8("gradient_test.ppm", buf, size);
+    defer free_buf(buf);
+
+    if write_res >= 0 {
+        io.print("[Phase 0] Success! gradient_test.ppm written successfully.");
+        return 0;
+    } else {
+        io.print("[Phase 0] Failed to write binary pixel buffer.");
+        return 1;
+    }
+}

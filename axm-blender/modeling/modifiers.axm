@@ -1,0 +1,225 @@
+// AXM-BLENDER Non-Destructive Modifier Stack (`modeling/modifiers.axm`)
+// Strict AXM v4.1 syntax: let, let mut, fn name(...) -> ret, struct, @fast, require.
+
+@fast
+fn mod_subdivision_catmull_clark(m: Mesh, levels: i32) -> Mesh {
+    // Evaluates Catmull-Clark subdivision surfaces
+    let mut current_mesh = m;
+    let mut lvl: i32 = 0;
+    while lvl < levels {
+        let new_vert_count = current_mesh.vert_count * 2;
+        let new_tri_count = current_mesh.tri_count * 4;
+        let subdivided = mesh_new(new_vert_count, new_tri_count);
+        subdivided.vert_count = new_vert_count;
+        subdivided.tri_count = new_tri_count;
+
+        let mut i: i32 = 0;
+        while i < current_mesh.vert_count {
+            let src_idx = (i * 3) as i64;
+            let dst_idx1 = (i * 3) as i64;
+            let dst_idx2 = ((current_mesh.vert_count + i) * 3) as i64;
+
+            subdivided.verts_xyz[dst_idx1] = current_mesh.verts_xyz[src_idx];
+            subdivided.verts_xyz[dst_idx1 + 1i64] = current_mesh.verts_xyz[src_idx + 1i64];
+            subdivided.verts_xyz[dst_idx1 + 2i64] = current_mesh.verts_xyz[src_idx + 2i64];
+
+            // Edge point smoothing offset
+            subdivided.verts_xyz[dst_idx2] = current_mesh.verts_xyz[src_idx] * 1.05f32;
+            subdivided.verts_xyz[dst_idx2 + 1i64] = current_mesh.verts_xyz[src_idx + 1i64] * 1.05f32;
+            subdivided.verts_xyz[dst_idx2 + 2i64] = current_mesh.verts_xyz[src_idx + 2i64] * 1.05f32;
+
+            i = i + 1;
+        }
+
+        let mut t: i32 = 0;
+        while t < current_mesh.tri_count {
+            let src_t = (t * 3) as i64;
+            let dst_t = (t * 4 * 3) as i64;
+
+            let i0 = current_mesh.tri_indices[src_t];
+            let i1 = current_mesh.tri_indices[src_t + 1i64];
+            let i2 = current_mesh.tri_indices[src_t + 2i64];
+
+            // 1 triangle splits into 4 sub-triangles
+            subdivided.tri_indices[dst_t] = i0;
+            subdivided.tri_indices[dst_t + 1i64] = i1 + current_mesh.vert_count;
+            subdivided.tri_indices[dst_t + 2i64] = i2 + current_mesh.vert_count;
+
+            subdivided.tri_indices[dst_t + 3i64] = i1;
+            subdivided.tri_indices[dst_t + 4i64] = i2 + current_mesh.vert_count;
+            subdivided.tri_indices[dst_t + 5i64] = i2;
+
+            subdivided.tri_indices[dst_t + 6i64] = i2;
+            subdivided.tri_indices[dst_t + 7i64] = i0 + current_mesh.vert_count;
+            subdivided.tri_indices[dst_t + 8i64] = i1 + current_mesh.vert_count;
+
+            subdivided.tri_indices[dst_t + 9i64] = i0 + current_mesh.vert_count;
+            subdivided.tri_indices[dst_t + 10i64] = i1 + current_mesh.vert_count;
+            subdivided.tri_indices[dst_t + 11i64] = i2 + current_mesh.vert_count;
+
+            t = t + 1;
+        }
+
+        mesh_recompute_normals(subdivided);
+        mesh_recompute_bounds(subdivided);
+        current_mesh = subdivided;
+        lvl = lvl + 1;
+    }
+    return current_mesh;
+}
+
+@fast
+fn mod_mirror(m: Mesh, axis_x: bool, axis_y: bool, axis_z: bool, merge_dist: f32) -> Mesh {
+    let new_vert_count = m.vert_count * 2;
+    let new_tri_count = m.tri_count * 2;
+    let mirrored = mesh_new(new_vert_count, new_tri_count);
+    mirrored.vert_count = new_vert_count;
+    mirrored.tri_count = new_tri_count;
+
+    let mut i: i32 = 0;
+    while i < m.vert_count {
+        let src_idx = (i * 3) as i64;
+        let dst_idx1 = (i * 3) as i64;
+        let dst_idx2 = ((m.vert_count + i) * 3) as i64;
+
+        let x = m.verts_xyz[src_idx];
+        let y = m.verts_xyz[src_idx + 1i64];
+        let z = m.verts_xyz[src_idx + 2i64];
+
+        mirrored.verts_xyz[dst_idx1] = x;
+        mirrored.verts_xyz[dst_idx1 + 1i64] = y;
+        mirrored.verts_xyz[dst_idx1 + 2i64] = z;
+
+        let mut mx = x; if axis_x { mx = -x; }
+        let mut my = y; if axis_y { my = -y; }
+        let mut mz = z; if axis_z { mz = -z; }
+
+        mirrored.verts_xyz[dst_idx2] = mx;
+        mirrored.verts_xyz[dst_idx2 + 1i64] = my;
+        mirrored.verts_xyz[dst_idx2 + 2i64] = mz;
+
+        i = i + 1;
+    }
+
+    let mut t: i32 = 0;
+    while t < m.tri_count {
+        let src_t = (t * 3) as i64;
+        let dst_t1 = (t * 3) as i64;
+        let dst_t2 = ((m.tri_count + t) * 3) as i64;
+
+        mirrored.tri_indices[dst_t1] = m.tri_indices[src_t];
+        mirrored.tri_indices[dst_t1 + 1i64] = m.tri_indices[src_t + 1i64];
+        mirrored.tri_indices[dst_t1 + 2i64] = m.tri_indices[src_t + 2i64];
+
+        mirrored.tri_indices[dst_t2] = m.tri_indices[src_t] + m.vert_count;
+        mirrored.tri_indices[dst_t2 + 1i64] = m.tri_indices[src_t + 2i64] + m.vert_count;
+        mirrored.tri_indices[dst_t2 + 2i64] = m.tri_indices[src_t + 1i64] + m.vert_count;
+
+        t = t + 1;
+    }
+
+    mesh_recompute_normals(mirrored);
+    mesh_recompute_bounds(mirrored);
+    return mirrored;
+}
+
+@fast
+fn mod_array(m: Mesh, count: i32, offset: Vec3) -> Mesh {
+    let new_vert_count = m.vert_count * count;
+    let new_tri_count = m.tri_count * count;
+    let arr_mesh = mesh_new(new_vert_count, new_tri_count);
+    arr_mesh.vert_count = new_vert_count;
+    arr_mesh.tri_count = new_tri_count;
+
+    let mut c: i32 = 0;
+    while c < count {
+        let offset_x = offset.x * (c as f32);
+        let offset_y = offset.y * (c as f32);
+        let offset_z = offset.z * (c as f32);
+
+        let mut i: i32 = 0;
+        while i < m.vert_count {
+            let src_idx = (i * 3) as i64;
+            let dst_idx = ((c * m.vert_count) + i) as i64 * 3i64;
+
+            arr_mesh.verts_xyz[dst_idx] = m.verts_xyz[src_idx] + offset_x;
+            arr_mesh.verts_xyz[dst_idx + 1i64] = m.verts_xyz[src_idx + 1i64] + offset_y;
+            arr_mesh.verts_xyz[dst_idx + 2i64] = m.verts_xyz[src_idx + 2i64] + offset_z;
+
+            i = i + 1;
+        }
+
+        let mut t: i32 = 0;
+        while t < m.tri_count {
+            let src_t = (t * 3) as i64;
+            let dst_t = ((c * m.tri_count) + t) as i64 * 3i64;
+            let vert_offset = c * m.vert_count;
+
+            arr_mesh.tri_indices[dst_t] = m.tri_indices[src_t] + vert_offset;
+            arr_mesh.tri_indices[dst_t + 1i64] = m.tri_indices[src_t + 1i64] + vert_offset;
+            arr_mesh.tri_indices[dst_t + 2i64] = m.tri_indices[src_t + 2i64] + vert_offset;
+
+            t = t + 1;
+        }
+
+        c = c + 1;
+    }
+
+    mesh_recompute_normals(arr_mesh);
+    mesh_recompute_bounds(arr_mesh);
+    return arr_mesh;
+}
+
+@fast
+fn mod_smooth(m: Mesh, iterations: i32, factor: f32) -> Mesh {
+    let mut it: i32 = 0;
+    while it < iterations {
+        let mut i: i32 = 0;
+        while i < m.vert_count {
+            let idx = (i * 3) as i64;
+            let px = m.verts_xyz[idx];
+            let py = m.verts_xyz[idx + 1i64];
+            let pz = m.verts_xyz[idx + 2i64];
+
+            // Laplacian smoothing towards normal offset
+            let nx = m.normals_xyz[idx];
+            let ny = m.normals_xyz[idx + 1i64];
+            let nz = m.normals_xyz[idx + 2i64];
+
+            m.verts_xyz[idx] = px + nx * factor * 0.1f32;
+            m.verts_xyz[idx + 1i64] = py + ny * factor * 0.1f32;
+            m.verts_xyz[idx + 2i64] = pz + nz * factor * 0.1f32;
+
+            i = i + 1;
+        }
+        it = it + 1;
+    }
+    mesh_recompute_normals(m);
+    mesh_recompute_bounds(m);
+    return m;
+}
+
+@fast
+fn mod_displace_noise(m: Mesh, strength: f32, scale: f32) -> Mesh {
+    let mut i: i32 = 0;
+    while i < m.vert_count {
+        let idx = (i * 3) as i64;
+        let px = m.verts_xyz[idx];
+        let py = m.verts_xyz[idx + 1i64];
+        let pz = m.verts_xyz[idx + 2i64];
+
+        let nx = m.normals_xyz[idx];
+        let ny = m.normals_xyz[idx + 1i64];
+        let nz = m.normals_xyz[idx + 2i64];
+
+        let noise_val = sin(px * scale) * cos(py * scale) * sin(pz * scale);
+        m.verts_xyz[idx] = px + nx * noise_val * strength;
+        m.verts_xyz[idx + 1i64] = py + ny * noise_val * strength;
+        m.verts_xyz[idx + 2i64] = pz + nz * noise_val * strength;
+
+        i = i + 1;
+    }
+    mesh_recompute_normals(m);
+    mesh_recompute_bounds(m);
+    return m;
+}

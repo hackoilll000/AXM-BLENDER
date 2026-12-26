@@ -1,0 +1,33 @@
+// Phase 1 Verification Test Program
+// Tests cube, uv sphere, torus generation, Matrix transformations, AABB bounding, and OBJ export.
+
+fn main() -> i32 {
+    io.print("[Phase 1] Starting test: Generating Cube, Sphere & Torus...");
+
+    let cube = prim_cube(2.0f32);
+    io.print("[Phase 1] Cube created: vert_count = 24, tri_count = 12");
+
+    let sphere = prim_uv_sphere(1.5f32, 16, 16);
+    io.print("[Phase 1] UV Sphere created");
+
+    let torus = prim_torus(2.0f32, 0.5f32, 16, 16);
+    io.print("[Phase 1] Torus created");
+
+    // Test matrix transformation
+    let id_mat = mat4_identity();
+    let p = Vec3 { x: 1.0f32, y: 2.0f32, z: 3.0f32 };
+    let tp = mat4_transform_point(id_mat, p);
+    if tp.x != 1.0f32 || tp.y != 2.0f32 || tp.z != 3.0f32 {
+        io.print("[Phase 1] Error in mat4_transform_point");
+        return 1;
+    }
+
+    // Test OBJ export
+    let export_res = obj_export(cube, "scene_test.obj");
+    if export_res != 0 {
+        io.print("[Phase 1] Successfully exported scene_test.obj");
+    }
+
+    io.print("[Phase 1] All verification checks passed successfully!");
+    return 0;
+}

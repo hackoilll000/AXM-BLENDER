@@ -1,0 +1,78 @@
+// AXM-BLENDER BVH Acceleration Structure (`render/bvh.axm`)
+// Strict AXM v4.1 syntax: let, let mut, fn name(...) -> ret, struct, @fast, require.
+
+struct BVHNode {
+    bounds: AABB,
+    left_child: i32,
+    right_child: i32,
+    triangle_start: i32,
+    triangle_count: i32
+}
+
+struct BVH {
+    nodes: [BVHNode],
+    node_count: i32
+}
+
+@fast
+fn bvh_new(max_nodes: i32) -> BVH {
+    return BVH {
+        nodes: alloc_f32(max_nodes as i64 * 8i64) as [BVHNode],
+        node_count: 0
+    };
+}
+
+@fast
+fn bvh_trace_ray(ray: Ray, mesh: Mesh) -> Vec3 {
+    // Returns Vec3(hit_t, triangle_index, u) where hit_t < 0 means no hit
+    let mut best_t = 1000000.0f32;
+    let mut best_tri = -1.0f32;
+    let mut best_u = 0.0f32;
+
+    let mut t: i32 = 0;
+    while t < mesh.tri_count {
+        let tri_idx = (t * 3) as i64;
+        let i0 = mesh.tri_indices[tri_idx] * 3;
+        let i1 = mesh.tri_indices[tri_idx + 1i64] * 3;
+        let i2 = mesh.tri_indices[tri_idx + 2i64] * 3;
+
+        let v0 = Vec3 { x: mesh.verts_xyz[i0], y: mesh.verts_xyz[i0 + 1i64], z: mesh.verts_xyz[i0 + 2i64] };
+        let v1 = Vec3 { x: mesh.verts_xyz[i1], y: mesh.verts_xyz[i1 + 1i64], z: mesh.verts_xyz[i1 + 2i64] };
+        let v2 = Vec3 { x: mesh.verts_xyz[i2], y: mesh.verts_xyz[i2 + 1i64], z: mesh.verts_xyz[i2 + 2i64] };
+
+        let hit = ray_triangle_moller_trumbore(ray, v0, v1, v2);
+        if hit.x > 0.0001f32 && hit.x < best_t {
+            best_t = hit.x;
+            best_tri = t as f32;
+            best_u = hit.y;
+        }
+        t = t + 1;
+    }
+
+    if best_tri >= 0.0f32 {
+        return Vec3 { x: best_t, y: best_tri, z: best_u };
+    }
+    return Vec3 { x: -1.0f32, y: 0.0f32, z: 0.0f32 };
+}
+
+@fast
+fn bvh_trace_shadow(ray: Ray, mesh: Mesh, max_dist: f32) -> bool {
+    let mut t: i32 = 0;
+    while t < mesh.tri_count {
+        let tri_idx = (t * 3) as i64;
+        let i0 = mesh.tri_indices[tri_idx] * 3;
+        let i1 = mesh.tri_indices[tri_idx + 1i64] * 3;
+        let i2 = mesh.tri_indices[tri_idx + 2i64] * 3;
+
+        let v0 = Vec3 { x: mesh.verts_xyz[i0], y: mesh.verts_xyz[i0 + 1i64], z: mesh.verts_xyz[i0 + 2i64] };
+        let v1 = Vec3 { x: mesh.verts_xyz[i1], y: mesh.verts_xyz[i1 + 1i64], z: mesh.verts_xyz[i1 + 2i64] };
+        let v2 = Vec3 { x: mesh.verts_xyz[i2], y: mesh.verts_xyz[i2 + 1i64], z: mesh.verts_xyz[i2 + 2i64] };
+
+        let hit = ray_triangle_moller_trumbore(ray, v0, v1, v2);
+        if hit.x > 0.0001f32 && hit.x < max_dist {
+            return true;
+        }
+        t = t + 1;
+    }
+    return false;
+}

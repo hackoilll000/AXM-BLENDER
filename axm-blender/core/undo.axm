@@ -1,0 +1,39 @@
+// AXM-BLENDER Command-Pattern Undo/Redo Stack (`core/undo.axm`)
+// Strict AXM v4.1 syntax: let, let mut, fn name(...) -> ret, struct, @fast, require.
+
+struct UndoCommand {
+    cmd_type: i32,
+    object_id: i32,
+    prev_pos: Vec3,
+    new_pos: Vec3
+}
+
+struct UndoStack {
+    commands: [UndoCommand],
+    capacity: i32,
+    top: i32
+}
+
+@fast
+fn undo_stack_new(capacity: i32) -> UndoStack {
+    return UndoStack {
+        commands: alloc_f32(capacity as i64 * 8i64) as [UndoCommand],
+        capacity: capacity,
+        top: 0
+    };
+}
+
+@fast
+fn undo_push(stack: UndoStack, cmd: UndoCommand) {
+    if stack.top < stack.capacity {
+        stack.commands[stack.top as i64] = cmd;
+        stack.top = stack.top + 1;
+    }
+}
+
+@fast
+fn undo_pop(stack: UndoStack) -> UndoCommand {
+    require(stack.top > 0);
+    stack.top = stack.top - 1;
+    return stack.commands[stack.top as i64];
+}

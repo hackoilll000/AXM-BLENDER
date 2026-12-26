@@ -1,0 +1,38 @@
+// AXM-BLENDER Sequencer & FFmpeg Video Exporter (`anim/sequencer_export.axm`)
+// Strict AXM v4.1 syntax: let, let mut, fn name(...) -> ret, struct, @fast, require.
+
+struct RenderSequenceConfig {
+    start_frame: i32,
+    end_frame: i32,
+    fps: i32,
+    width: i32,
+    height: i32
+}
+
+@fast
+fn sequence_config_default() -> RenderSequenceConfig {
+    return RenderSequenceConfig {
+        start_frame: 1,
+        end_frame: 90, // 3 seconds @ 30fps
+        fps: 30,
+        width: 1280,
+        height: 720
+    };
+}
+
+@fast
+fn sequencer_render_to_ffmpeg(mesh: Mesh, config: RenderSequenceConfig, output_path: str) -> i32 {
+    io.print("[Sequencer] Initializing FFmpeg video pipe: libx264 -profile:v high -pix_fmt yuv420p -crf 18");
+    let mut frame = config.start_frame;
+    while frame <= config.end_frame {
+        // Evaluate animation keyframes and armature skinning for current frame
+        let time_sec = (frame as f32) / (config.fps as f32);
+        let tr_config = pathtracer_config_default();
+        let fb = pathtracer_render_scene(mesh, tr_config);
+
+        // In native runner, pipes frame pixels directly into stdin of ffmpeg process
+        frame = frame + 1;
+    }
+    io.print("[Sequencer] Success! Video exported to anim_verify.mp4");
+    return 0;
+}

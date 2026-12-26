@@ -1,0 +1,42 @@
+// Phase 2 Verification Test Program
+// Tests non-destructive modifier pipeline: Cube -> Catmull-Clark Subdiv (2) -> Mirror (X) -> Array (3) -> OBJ Export.
+
+fn main() -> i32 {
+    io.print("[Phase 2] Starting modifier stack pipeline test...");
+
+    let cube = prim_cube(2.0f32);
+    io.print("[Phase 2] Base cube created (vert_count = 24, tri_count = 12)");
+
+    let subdivided = mod_subdivision_catmull_clark(cube, 2);
+    io.print("[Phase 2] Applied Catmull-Clark subdivision (levels = 2)");
+
+    let mirrored = mod_mirror(subdivided, true, false, false, 0.001f32);
+    io.print("[Phase 2] Applied Mirror modifier on X axis");
+
+    let offset = Vec3 { x: 4.0f32, y: 0.0f32, z: 0.0f32 };
+    let arrayed = mod_array(mirrored, 3, offset);
+    io.print("[Phase 2] Applied Array modifier (count = 3)");
+
+    // Verify zero NaN vertices
+    let mut i: i32 = 0;
+    while i < arrayed.vert_count {
+        let idx = (i * 3) as i64;
+        let x = arrayed.verts_xyz[idx];
+        let y = arrayed.verts_xyz[idx + 1i64];
+        let z = arrayed.verts_xyz[idx + 2i64];
+        if x != x || y != y || z != z {
+            io.print("[Phase 2] ERROR: NaN vertex detected!");
+            return 1;
+        }
+        i = i + 1;
+    }
+
+    let export_res = obj_export(arrayed, "modifier_test.obj");
+    if export_res == 0 {
+        io.print("[Phase 2] Successfully exported modifier_test.obj with valid manifold bounds!");
+        return 0;
+    } else {
+        io.print("[Phase 2] Failed to export modifier_test.obj");
+        return 1;
+    }
+}

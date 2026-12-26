@@ -1,0 +1,51 @@
+// AXM-LANG v4.1 Standard Library: PCG32 Random Number Generator
+// Strict AXM v4.1 syntax: let, let mut, fn name(...) -> ret, struct, @fast, require contracts.
+
+struct PcgRng {
+    state: u64,
+    inc: u64
+}
+
+fn rng_new(seed: u64, seq: u64) -> PcgRng {
+    let mut rng = PcgRng { state: 0u64, inc: (seq << 1u64) | 1u64 };
+    rng_seed(rng, seed, seq);
+    return rng;
+}
+
+@fast
+fn rng_seed(rng: PcgRng, seed: u64, seq: u64) {
+    rng.state = 0u64;
+    rng.inc = (seq << 1u64) | 1u64;
+    let _ = rng_next_u32(rng);
+    rng.state = rng.state + seed;
+    let _ = rng_next_u32(rng);
+}
+
+@fast
+fn rng_next_u32(rng: PcgRng) -> u32 {
+    require(rng != null);
+    let oldstate = rng.state;
+    // Advance internal state
+    rng.state = oldstate * 6364136223846793005u64 + rng.inc;
+    // Calculate output function (XSH RR)
+    let xorshifted = ((oldstate >> 18u64) ^ oldstate) >> 27u64;
+    let rot = oldstate >> 59u64;
+    let rot_u32 = rot as u32;
+    let neg_rot = (32u32 - rot_u32) & 31u32;
+    let xorshifted_u32 = xorshifted as u32;
+    return (xorshifted_u32 >> rot_u32) | (xorshifted_u32 << neg_rot);
+}
+
+@fast
+fn rng_f32(rng: PcgRng) -> f32 {
+    let u = rng_next_u32(rng);
+    // Convert to [0.0, 1.0) float via 24-bit mantissa division
+    let masked = u & 0x00FFFFFFu32;
+    return (masked as f32) * (1.0f32 / 16777216.0f32);
+}
+
+@fast
+fn rng_range_f32(rng: PcgRng, min_val: f32, max_val: f32) -> f32 {
+    let t = rng_f32(rng);
+    return min_val + (max_val - min_val) * t;
+}

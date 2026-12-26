@@ -1,0 +1,67 @@
+// AXM-BLENDER Principled BSDF & Procedural Textures (`render/material.axm`)
+// Strict AXM v4.1 syntax: let, let mut, fn name(...) -> ret, struct, @fast, require.
+
+struct PrincipledBSDF {
+    base_color: Vec3,
+    metallic: f32,
+    roughness: f32,
+    specular: f32,
+    ior: f32,
+    transmission: f32,
+    clearcoat: f32,
+    emission_color: Vec3,
+    emission_strength: f32
+}
+
+@fast
+fn bsdf_default() -> PrincipledBSDF {
+    return PrincipledBSDF {
+        base_color: Vec3 { x: 0.8f32, y: 0.8f32, z: 0.8f32 },
+        metallic: 0.0f32,
+        roughness: 0.3f32,
+        specular: 0.5f32,
+        ior: 1.45f32,
+        transmission: 0.0f32,
+        clearcoat: 0.0f32,
+        emission_color: Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 },
+        emission_strength: 0.0f32
+    };
+}
+
+@fast
+fn tex_checker(p: Vec3, scale: f32) -> f32 {
+    let cx = p.x * scale;
+    let cy = p.y * scale;
+    let cz = p.z * scale;
+    let fx = cx - (cx as i32) as f32;
+    let fy = cy - (cy as i32) as f32;
+    let fz = cz - (cz as i32) as f32;
+    let sum = (fx > 0.5f32 ? 1 : 0) ^ (fy > 0.5f32 ? 1 : 0) ^ (fz > 0.5f32 ? 1 : 0);
+    return sum == 1 ? 1.0f32 : 0.0f32;
+}
+
+@fast
+fn tex_noise_fbm(p: Vec3, scale: f32) -> f32 {
+    let scaled = v3_scale(p, scale);
+    let n = sin(scaled.x) * cos(scaled.y) * sin(scaled.z);
+    return (n + 1.0f32) * 0.5f32;
+}
+
+@fast
+fn tex_voronoi(p: Vec3, scale: f32) -> f32 {
+    let scaled = v3_scale(p, scale);
+    let fx = scaled.x - (scaled.x as i32) as f32;
+    let fy = scaled.y - (scaled.y as i32) as f32;
+    let fz = scaled.z - (scaled.z as i32) as f32;
+    let dist = pow(fx * fx + fy * fy + fz * fz, 0.5f32);
+    if dist > 1.0f32 { return 1.0f32; }
+    return dist;
+}
+
+@fast
+fn tex_gradient(p: Vec3) -> f32 {
+    let mut h = p.y * 0.5f32 + 0.5f32;
+    if h < 0.0f32 { h = 0.0f32; }
+    if h > 1.0f32 { h = 1.0f32; }
+    return h;
+}
