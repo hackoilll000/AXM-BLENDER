@@ -17,11 +17,12 @@ struct HitRecord {
     bool hit = false;
 };
 
-struct BVHNode {
+struct alignas(32) BVHNode {
     AABB bounds;
     int left_or_first = 0;
     int count = 0; // >0 means leaf, 0 means internal (left = left_or_first, right = left_or_first + 1)
 };
+static_assert(sizeof(BVHNode) == 32, "BVHNode must fit cleanly in half a 64-byte cache line");
 
 class BVH {
 public:
@@ -83,14 +84,18 @@ public:
         rec.t = tmax;
         if (nodes.empty() || !mesh) return false;
 
-        int stack[64];
+        float root_t = 0.0f;
+        if (!nodes[0].bounds.hit_dist(r, 1e-4f, rec.t, root_t)) return false;
+
+        struct StackEntry { int idx; float t_enter; };
+        StackEntry stack[64];
         int sp = 0;
-        stack[sp++] = 0;
+        stack[sp++] = {0, root_t};
 
         while (sp > 0) {
-            const BVHNode& node = nodes[stack[--sp]];
-            float box_t = 0.0f;
-            if (!node.bounds.hit_dist(r, 1e-4f, rec.t, box_t)) continue;
+            const StackEntry entry = stack[--sp];
+            if (entry.t_enter >= rec.t) continue;
+            const BVHNode& node = nodes[entry.idx];
 
             if (node.count > 0) {
                 for (int i = 0; i < node.count; ++i) {
@@ -114,16 +119,16 @@ public:
                 bool hr = nodes[right].bounds.hit_dist(r, 1e-4f, rec.t, tr);
                 if (hl && hr) {
                     if (tl < tr) {
-                        stack[sp++] = right;
-                        stack[sp++] = left;
+                        stack[sp++] = {right, tr};
+                        stack[sp++] = {left, tl};
                     } else {
-                        stack[sp++] = left;
-                        stack[sp++] = right;
+                        stack[sp++] = {left, tl};
+                        stack[sp++] = {right, tr};
                     }
                 } else if (hl) {
-                    stack[sp++] = left;
+                    stack[sp++] = {left, tl};
                 } else if (hr) {
-                    stack[sp++] = right;
+                    stack[sp++] = {right, tr};
                 }
             }
         }
@@ -143,12 +148,13 @@ public:
 
     bool trace_shadow(const Ray& r, float tmax) const {
         if (nodes.empty() || !mesh) return false;
+        if (!nodes[0].bounds.hit(r, 1e-4f, tmax)) return false;
+
         int stack[64];
         int sp = 0;
         stack[sp++] = 0;
         while (sp > 0) {
             const BVHNode& node = nodes[stack[--sp]];
-            if (!node.bounds.hit(r, 1e-4f, tmax)) continue;
             if (node.count > 0) {
                 for (int i = 0; i < node.count; ++i) {
                     int ti = tri_order[node.left_or_first + i];
@@ -161,8 +167,9 @@ public:
                 }
             } else {
                 int left = node.left_or_first;
-                stack[sp++] = left + 1;
-                stack[sp++] = left;
+                int right = left + 1;
+                if (nodes[right].bounds.hit(r, 1e-4f, tmax)) stack[sp++] = right;
+                if (nodes[left].bounds.hit(r, 1e-4f, tmax)) stack[sp++] = left;
             }
         }
         return false;

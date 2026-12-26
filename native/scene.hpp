@@ -119,24 +119,37 @@ inline EvaluatedSurface evaluate_material_texture(const TextureCache* cache, con
         out.albedo = clamp01(mat.albedo * (0.85f + n * 0.3f));
     }
 
-    // Real PNG/JPG/HDR texture map sampling via stb_image cache
+    // Real PNG/JPG/HDR texture map sampling via stb_image cache (UV or seamless triplanar blending)
     if (cache) {
+        auto sample_triplanar = [&](const TextureImage* ti, const Vec3& wn) -> Vec4 {
+            float wx = std::pow(std::fabs(wn.x), 4.0f);
+            float wy = std::pow(std::fabs(wn.y), 4.0f);
+            float wz = std::pow(std::fabs(wn.z), 4.0f);
+            float inv_w = 1.0f / std::max(1e-5f, wx + wy + wz);
+            wx *= inv_w; wy *= inv_w; wz *= inv_w;
+            Vec3 tp = local_p * (0.05f * scale);
+            Vec4 cx = ti->sample_bilinear(tp.z, tp.y);
+            Vec4 cy = ti->sample_bilinear(tp.x, tp.z);
+            Vec4 cz = ti->sample_bilinear(tp.x, tp.y);
+            return cx * wx + cy * wy + cz * wz;
+        };
+
         Vec2 tuv = {uv.x * scale, uv.y * scale};
         if (!mat.albedo_map.empty()) {
             if (const TextureImage* ti = cache->find(mat.albedo_map, true)) {
-                Vec4 c = ti->sample_bilinear(tuv.x, tuv.y);
+                Vec4 c = mat.triplanar ? sample_triplanar(ti, world_n) : ti->sample_bilinear(tuv.x, tuv.y);
                 out.albedo = clamp01(Vec3(c.x, c.y, c.z) * mat.albedo);
             }
         }
         if (!mat.roughness_map.empty()) {
             if (const TextureImage* rt = cache->find(mat.roughness_map, false)) {
-                Vec4 c = rt->sample_bilinear(tuv.x, tuv.y);
+                Vec4 c = mat.triplanar ? sample_triplanar(rt, world_n) : rt->sample_bilinear(tuv.x, tuv.y);
                 out.roughness = std::clamp(c.y * mat.roughness, 0.04f, 1.0f);
             }
         }
         if (!mat.normal_map.empty()) {
             if (const TextureImage* nt = cache->find(mat.normal_map, false)) {
-                Vec4 c = nt->sample_bilinear(tuv.x, tuv.y);
+                Vec4 c = mat.triplanar ? sample_triplanar(nt, world_n) : nt->sample_bilinear(tuv.x, tuv.y);
                 Vec3 tn = normalize(Vec3(c.x * 2.0f - 1.0f, c.y * 2.0f - 1.0f, std::max(0.05f, c.z * 2.0f - 1.0f)));
                 Vec3 b1, b2;
                 build_onb(world_n, b1, b2);
@@ -310,6 +323,9 @@ struct Scene {
     bool show_floor = true;
     Vec3 floor_color{0.11f, 0.12f, 0.15f};
     std::string hdri_env_map;
+    SkyMode sky_mode = SkyMode::Studio;
+    Vec3 sun_dir{0.55f, 0.45f, 0.42f};
+    float turbidity = 2.5f;
     TextureCache tex_cache;
     FogSettings fog;
     SceneCameraConfig camera;
@@ -530,22 +546,67 @@ struct Scene {
         build_tlas_node(0, 0, static_cast<int>(tlas_order.size()));
     }
 
+    void auto_frame_camera(float aspect, bool cinema_bars) {
+        if (objects.empty()) return;
+        AABB hero;
+        int hero_cnt = 0;
+        for (const auto& o : objects) {
+            if (!o.cur_visible || o.mesh.tris.empty()) continue;
+            Vec3 ext = o.world_bounds.extent();
+            if (ext.x < 160.0f && ext.z < 160.0f) {
+                hero.expand(o.world_bounds);
+                hero_cnt++;
+            }
+        }
+        if (hero_cnt == 0) {
+            for (const auto& o : objects) {
+                if (o.cur_visible && !o.mesh.tris.empty()) {
+                    hero.expand(o.world_bounds);
+                    hero_cnt++;
+                }
+            }
+        }
+        if (hero_cnt == 0 || !std::isfinite(hero.bmin.x)) return;
+
+        Vec3 ctr = hero.center();
+        Vec3 ext = hero.extent();
+        float radius = std::max(2.0f, 0.5f * length(ext));
+        float half_vfov = 0.5f * camera.fov_deg * static_cast<float>(PI) / 180.0f;
+        float bar_safe = cinema_bars ? 0.74f : 0.88f;
+        float safe_vh = std::tan(half_vfov) * bar_safe;
+        float safe_hh = std::tan(half_vfov) * std::max(0.25f, aspect) * 0.86f;
+        float req_dist = std::max(radius / std::max(0.12f, safe_vh), radius / std::max(0.12f, safe_hh)) * 1.15f;
+
+        Vec3 view_dir = camera.eye - camera.target;
+        float cur_dist = length(view_dir);
+        if (cur_dist < 1e-4f) view_dir = normalize(Vec3(0.6f, 0.35f, 0.75f));
+        else view_dir = view_dir / cur_dist;
+
+        camera.target = ctr;
+        camera.eye = ctr + view_dir * std::max(cur_dist, req_dist);
+    }
+
     bool trace_ray(const Ray& wr, float tmax, SceneHit& best) const {
         best.hit = false;
         best.t = tmax;
         if (tlas_nodes.empty()) return false;
 
-        int stack[64];
+        float root_t = 0.0f;
+        if (!tlas_nodes[0].bounds.hit_dist(wr, 1e-4f, best.t, root_t)) return false;
+
+        struct StackItem { int idx; float t_enter; };
+        StackItem stack[64];
         int sp = 0;
-        stack[sp++] = 0;
+        stack[sp++] = {0, root_t};
 
         while (sp > 0) {
-            const TLASNode& node = tlas_nodes[stack[--sp]];
-            float bt = 0.0f;
-            if (!node.bounds.hit_dist(wr, 1e-4f, best.t, bt)) continue;
+            const StackItem entry = stack[--sp];
+            if (entry.t_enter >= best.t) continue;
+            const TLASNode& node = tlas_nodes[entry.idx];
             if (node.count > 0) {
                 for (int i = 0; i < node.count; ++i) {
                     TLASRef ref = tlas_order[node.left_or_first + i];
+                    if (!ref_bounds(ref).hit(wr, 1e-4f, best.t)) continue;
                     int oid = ref.is_inst ? instances[ref.index].master_obj_idx : ref.index;
                     const Mat4& inv_w = ref.is_inst ? instances[ref.index].inv_world_mat : objects[oid].inv_world_mat;
                     const SceneObject& obj = objects[oid];
@@ -593,8 +654,23 @@ struct Scene {
                 }
             } else {
                 int left = node.left_or_first;
-                stack[sp++] = left + 1;
-                stack[sp++] = left;
+                int right = left + 1;
+                float tl = 0.0f, tr_d = 0.0f;
+                bool hl = tlas_nodes[left].bounds.hit_dist(wr, 1e-4f, best.t, tl);
+                bool hr_box = tlas_nodes[right].bounds.hit_dist(wr, 1e-4f, best.t, tr_d);
+                if (hl && hr_box) {
+                    if (tl < tr_d) {
+                        stack[sp++] = {right, tr_d};
+                        stack[sp++] = {left, tl};
+                    } else {
+                        stack[sp++] = {left, tl};
+                        stack[sp++] = {right, tr_d};
+                    }
+                } else if (hl) {
+                    stack[sp++] = {left, tl};
+                } else if (hr_box) {
+                    stack[sp++] = {right, tr_d};
+                }
             }
         }
         return best.hit;
@@ -602,15 +678,16 @@ struct Scene {
 
     bool trace_shadow(const Ray& wr, float tmax) const {
         if (tlas_nodes.empty()) return false;
+        if (!tlas_nodes[0].bounds.hit(wr, 1e-4f, tmax)) return false;
         int stack[64];
         int sp = 0;
         stack[sp++] = 0;
         while (sp > 0) {
             const TLASNode& node = tlas_nodes[stack[--sp]];
-            if (!node.bounds.hit(wr, 1e-4f, tmax)) continue;
             if (node.count > 0) {
                 for (int i = 0; i < node.count; ++i) {
                     TLASRef ref = tlas_order[node.left_or_first + i];
+                    if (!ref_bounds(ref).hit(wr, 1e-4f, tmax)) continue;
                     int oid = ref.is_inst ? instances[ref.index].master_obj_idx : ref.index;
                     const Mat4& inv_w = ref.is_inst ? instances[ref.index].inv_world_mat : objects[oid].inv_world_mat;
                     const SceneObject& obj = objects[oid];
@@ -624,8 +701,9 @@ struct Scene {
                 }
             } else {
                 int left = node.left_or_first;
-                stack[sp++] = left + 1;
-                stack[sp++] = left;
+                int right = left + 1;
+                if (tlas_nodes[right].bounds.hit(wr, 1e-4f, tmax)) stack[sp++] = right;
+                if (tlas_nodes[left].bounds.hit(wr, 1e-4f, tmax)) stack[sp++] = left;
             }
         }
         return false;
@@ -645,12 +723,72 @@ private:
             tlas_nodes[nid].count = count;
             return;
         }
-        int axis = cb.longest_axis();
+
+        // Binned SAH across 8 bins on all 3 axes
+        constexpr int BINS = 8;
+        int best_axis = cb.longest_axis();
+        int best_split = -1;
+        float best_cost = std::numeric_limits<float>::infinity();
+
+        for (int axis = 0; axis < 3; ++axis) {
+            float cmin = cb.bmin[axis], cmax = cb.bmax[axis];
+            if (cmax - cmin < 1e-5f) continue;
+
+            struct Bin { AABB b; int cnt = 0; };
+            Bin bins[BINS];
+            float inv_span = static_cast<float>(BINS) / (cmax - cmin);
+            for (int i = 0; i < count; ++i) {
+                const AABB& rb = ref_bounds(tlas_order[first + i]);
+                int bidx = std::clamp(static_cast<int>((rb.center()[axis] - cmin) * inv_span), 0, BINS - 1);
+                bins[bidx].cnt++;
+                bins[bidx].b.expand(rb);
+            }
+
+            AABB lbox[BINS - 1], rbox[BINS - 1];
+            int lcnt[BINS - 1], rcnt[BINS - 1];
+            AABB la, ra;
+            int lc = 0, rc = 0;
+            for (int i = 0; i < BINS - 1; ++i) {
+                la.expand(bins[i].b);
+                lc += bins[i].cnt;
+                lbox[i] = la;
+                lcnt[i] = lc;
+                int ri = BINS - 1 - i;
+                ra.expand(bins[ri].b);
+                rc += bins[ri].cnt;
+                rbox[BINS - 2 - i] = ra;
+                rcnt[BINS - 2 - i] = rc;
+            }
+            for (int i = 0; i < BINS - 1; ++i) {
+                if (lcnt[i] == 0 || rcnt[i] == 0) continue;
+                float cost = lcnt[i] * lbox[i].half_area() + rcnt[i] * rbox[i].half_area();
+                if (cost < best_cost) {
+                    best_cost = cost;
+                    best_axis = axis;
+                    best_split = i;
+                }
+            }
+        }
+
         int mid = first + count / 2;
-        std::nth_element(tlas_order.begin() + first, tlas_order.begin() + mid, tlas_order.begin() + first + count,
-            [&](TLASRef a, TLASRef b) {
-                return ref_bounds(a).center()[axis] < ref_bounds(b).center()[axis];
-            });
+        if (best_split >= 0) {
+            float cmin = cb.bmin[best_axis], cmax = cb.bmax[best_axis];
+            float inv_span = static_cast<float>(BINS) / (cmax - cmin);
+            auto it = std::partition(tlas_order.begin() + first, tlas_order.begin() + first + count,
+                [&](TLASRef r) {
+                    int bidx = std::clamp(static_cast<int>((ref_bounds(r).center()[best_axis] - cmin) * inv_span), 0, BINS - 1);
+                    return bidx <= best_split;
+                });
+            mid = static_cast<int>(it - tlas_order.begin());
+        }
+        if (mid <= first || mid >= first + count) {
+            mid = first + count / 2;
+            std::nth_element(tlas_order.begin() + first, tlas_order.begin() + mid, tlas_order.begin() + first + count,
+                [&](TLASRef a, TLASRef b) {
+                    return ref_bounds(a).center()[best_axis] < ref_bounds(b).center()[best_axis];
+                });
+        }
+
         int left = static_cast<int>(tlas_nodes.size());
         tlas_nodes.emplace_back();
         tlas_nodes.emplace_back();
@@ -782,6 +920,7 @@ inline Material read_material(const JsonValue& jm, const std::string& obj_name) 
     if (jm.has("texture")) m.texture = jm.get("texture").as_s("none");
     if (jm.has("texture_scale")) m.texture_scale = jm.get("texture_scale").as_f(1.0f);
     if (jm.has("bump_strength")) m.bump_strength = jm.get("bump_strength").as_f(0.0f);
+    if (jm.has("triplanar")) m.triplanar = jm.get("triplanar").as_b(false);
     if (jm.has("albedo_map")) m.albedo_map = jm.get("albedo_map").as_s("");
     if (jm.has("normal_map")) m.normal_map = jm.get("normal_map").as_s("");
     if (jm.has("roughness_map")) m.roughness_map = jm.get("roughness_map").as_s("");
@@ -814,6 +953,9 @@ inline Scene load_scene_from_json(const JsonValue& root, bool run_physics_if_pre
     sc.show_floor = root.has("show_floor") ? root.get("show_floor").as_b(true) : true;
     if (root.has("floor_color")) sc.floor_color = scene_io_detail::read_vec3(root.get("floor_color"), sc.floor_color);
     if (root.has("hdri_env_map")) sc.hdri_env_map = root.get("hdri_env_map").as_s("");
+    if (root.has("sky")) sc.sky_mode = parse_sky_mode(root.get("sky").as_s("studio"));
+    if (root.has("sun_dir")) sc.sun_dir = normalize(scene_io_detail::read_vec3(root.get("sun_dir"), sc.sun_dir));
+    if (root.has("turbidity")) sc.turbidity = std::clamp(root.get("turbidity").as_f(2.5f), 1.0f, 10.0f);
 
     if (root.has("physics") && root.get("physics").is_obj()) {
         const auto& jp = root.get("physics");

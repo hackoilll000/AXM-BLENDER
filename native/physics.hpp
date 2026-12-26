@@ -262,6 +262,7 @@ struct RBState {
     bool shattered = false;
     float shatter_speed = 4.0f;
     float shatter_time = -1.0f;
+    bool ground_contact = false;
 };
 
 inline Vec3 world_inv_inertia_mul(const RBState& b, const Vec3& torque) {
@@ -517,7 +518,7 @@ inline void simulate_scene_physics_and_vfx(SceneT& sc, int override_frames = 0) 
         : std::max(2, static_cast<int>(std::ceil(sc.duration_sec * fps)) + 1);
     float duration = sc.duration_sec;
     float frame_dt = (total_frames <= 1) ? (1.0f / fps) : (duration / static_cast<float>(total_frames - 1));
-    int substeps = std::clamp(sc.physics.substeps, 1, 24);
+    int substeps = std::clamp(std::max(sc.physics.substeps, 10), 10, 32);
     float sub_dt = frame_dt / static_cast<float>(substeps);
 
     sc.impact_events.clear();
@@ -785,9 +786,11 @@ inline void simulate_scene_physics_and_vfx(SceneT& sc, int override_frames = 0) 
                 // Ground plane collisions (y = sc.floor_y)
                 for (auto& b : bodies) {
                     if (!b.active || !b.dynamic) continue;
+                    b.ground_contact = false;
                     if (b.is_sphere) {
                         float min_y = b.pos.y - b.radius;
                         if (min_y < sc.floor_y) {
+                            b.ground_contact = true;
                             float pen = sc.floor_y - min_y;
                             Vec3 contact = {b.pos.x, sc.floor_y, b.pos.z};
                             float impact_spd = -b.vel.y;
@@ -820,6 +823,7 @@ inline void simulate_scene_physics_and_vfx(SceneT& sc, int override_frames = 0) 
                             }
                         }
                         if (below_cnt > 0) {
+                            b.ground_contact = true;
                             Vec3 contact = deepest_sum / static_cast<float>(below_cnt);
                             float pen = sc.floor_y - min_corner_y;
                             Vec3 vc = b.vel + cross(b.ang_vel, contact - b.pos);
@@ -835,6 +839,14 @@ inline void simulate_scene_physics_and_vfx(SceneT& sc, int override_frames = 0) 
                             phys_detail::resolve_contact_impulse(b, nullptr, contact, {0, 1, 0}, pen);
                             if (will_shatter) trigger_shatter(b, t_cur, {0, 1, 0});
                         }
+                    }
+                    // Sleep-damping threshold when resting flat against floor
+                    if (b.ground_contact && !b.shattered &&
+                        length(b.vel) < 0.16f && length(b.ang_vel) < 0.14f) {
+                        b.vel *= 0.2f;
+                        b.ang_vel *= 0.15f;
+                        if (length(b.vel) < 0.03f) b.vel = {0, 0, 0};
+                        if (length(b.ang_vel) < 0.03f) b.ang_vel = {0, 0, 0};
                     }
                 }
 

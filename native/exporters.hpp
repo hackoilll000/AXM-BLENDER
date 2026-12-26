@@ -122,15 +122,16 @@ inline bool export_glb_binary(const Mesh& m, const std::string& path) {
 
     size_t pos_bytes = buf.positions.size() * 12;
     size_t norm_bytes = buf.normals.size() * 12;
+    size_t uv_bytes = buf.uvs.size() * 8;
     size_t idx_bytes = buf.indices.size() * 4;
-    size_t bin_len = pos_bytes + norm_bytes + idx_bytes;
+    size_t bin_len = pos_bytes + norm_bytes + uv_bytes + idx_bytes;
     size_t bin_pad = (4 - (bin_len % 4)) % 4;
     size_t bin_chunk_len = bin_len + bin_pad;
 
     std::ostringstream js;
     js << std::fixed << std::setprecision(6);
     js << "{"
-       << "\"asset\":{\"version\":\"2.0\",\"generator\":\"AXM-BLENDER Native Engine\"},"
+       << "\"asset\":{\"version\":\"2.0\",\"generator\":\"AXM-BLENDER v7.0 Native Engine\"},"
        << "\"scene\":0,"
        << "\"scenes\":[{\"nodes\":[0]}],"
        << "\"nodes\":[{\"mesh\":0,\"name\":\"" << m.name << "\"}],"
@@ -140,20 +141,22 @@ inline bool export_glb_binary(const Mesh& m, const std::string& path) {
        << "\"roughnessFactor\":" << m.mat.roughness
        << "}}],"
        << "\"meshes\":[{\"name\":\"" << m.name << "\",\"primitives\":[{"
-       << "\"attributes\":{\"POSITION\":0,\"NORMAL\":1},"
-       << "\"indices\":2,\"material\":0,\"mode\":4"
+       << "\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2},"
+       << "\"indices\":3,\"material\":0,\"mode\":4"
        << "}]}],"
        << "\"accessors\":["
        << "{\"bufferView\":0,\"componentType\":5126,\"count\":" << buf.positions.size()
        << ",\"type\":\"VEC3\",\"min\":[" << buf.min_pos.x << "," << buf.min_pos.y << "," << buf.min_pos.z
        << "],\"max\":[" << buf.max_pos.x << "," << buf.max_pos.y << "," << buf.max_pos.z << "]},"
        << "{\"bufferView\":1,\"componentType\":5126,\"count\":" << buf.normals.size() << ",\"type\":\"VEC3\"},"
-       << "{\"bufferView\":2,\"componentType\":5125,\"count\":" << buf.indices.size() << ",\"type\":\"SCALAR\"}"
+       << "{\"bufferView\":2,\"componentType\":5126,\"count\":" << buf.uvs.size() << ",\"type\":\"VEC2\"},"
+       << "{\"bufferView\":3,\"componentType\":5125,\"count\":" << buf.indices.size() << ",\"type\":\"SCALAR\"}"
        << "],"
        << "\"bufferViews\":["
        << "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":" << pos_bytes << ",\"target\":34962},"
        << "{\"buffer\":0,\"byteOffset\":" << pos_bytes << ",\"byteLength\":" << norm_bytes << ",\"target\":34962},"
-       << "{\"buffer\":0,\"byteOffset\":" << (pos_bytes + norm_bytes) << ",\"byteLength\":" << idx_bytes << ",\"target\":34963}"
+       << "{\"buffer\":0,\"byteOffset\":" << (pos_bytes + norm_bytes) << ",\"byteLength\":" << uv_bytes << ",\"target\":34962},"
+       << "{\"buffer\":0,\"byteOffset\":" << (pos_bytes + norm_bytes + uv_bytes) << ",\"byteLength\":" << idx_bytes << ",\"target\":34963}"
        << "],"
        << "\"buffers\":[{\"byteLength\":" << bin_len << "}]"
        << "}";
@@ -182,6 +185,7 @@ inline bool export_glb_binary(const Mesh& m, const std::string& path) {
     std::fwrite(bhdr, 4, 2, fp);
     std::fwrite(buf.positions.data(), 12, buf.positions.size(), fp);
     std::fwrite(buf.normals.data(), 12, buf.normals.size(), fp);
+    std::fwrite(buf.uvs.data(), 8, buf.uvs.size(), fp);
     std::fwrite(buf.indices.data(), 4, buf.indices.size(), fp);
     if (bin_pad > 0) {
         uint8_t zeros[4] = {0, 0, 0, 0};
@@ -408,11 +412,13 @@ inline bool export_scene_glb_binary(const SceneT& scene, const std::string& path
 
         int bv_p = append_bytes(eb.positions.data(), eb.positions.size() * 12, 34962);
         int bv_n = append_bytes(eb.normals.data(), eb.normals.size() * 12, 34962);
+        int bv_t = append_bytes(eb.uvs.data(), eb.uvs.size() * 8, 34962);
         int bv_i = append_bytes(eb.indices.data(), eb.indices.size() * 4, 34963);
 
         int a_p = static_cast<int>(accs.size());
         accs.push_back({bv_p, 5126, eb.positions.size(), "VEC3", true, eb.min_pos, eb.max_pos});
         accs.push_back({bv_n, 5126, eb.normals.size(), "VEC3", false, {}, {}});
+        accs.push_back({bv_t, 5126, eb.uvs.size(), "VEC2", false, {}, {}});
         accs.push_back({bv_i, 5125, eb.indices.size(), "SCALAR", false, {}, {}});
         mesh_pos_acc[oi] = a_p;
         gltf_mesh_idx[oi] = static_cast<int>(valid_obj_indices.size());
@@ -495,7 +501,7 @@ inline bool export_scene_glb_binary(const SceneT& scene, const std::string& path
     // Serialize JSON chunk
     std::ostringstream js;
     js << std::fixed << std::setprecision(6);
-    js << "{\"asset\":{\"version\":\"2.0\",\"generator\":\"AXM-BLENDER v6.0 Native Engine\"}";
+    js << "{\"asset\":{\"version\":\"2.0\",\"generator\":\"AXM-BLENDER v7.0 Native Engine\"}";
 
     std::vector<std::string> exts;
     if (use_transmission) exts.push_back("KHR_materials_transmission");
@@ -601,8 +607,8 @@ inline bool export_scene_glb_binary(const SceneT& scene, const std::string& path
         if (mi) js << ",";
         int a0 = mesh_pos_acc[oi];
         js << "{\"name\":\"" << esc_json(scene.objects[oi].name) << "\",\"primitives\":[{"
-           << "\"attributes\":{\"POSITION\":" << a0 << ",\"NORMAL\":" << (a0 + 1)
-           << "},\"indices\":" << (a0 + 2) << ",\"material\":" << mi << ",\"mode\":4"
+           << "\"attributes\":{\"POSITION\":" << a0 << ",\"NORMAL\":" << (a0 + 1) << ",\"TEXCOORD_0\":" << (a0 + 2)
+           << "},\"indices\":" << (a0 + 3) << ",\"material\":" << mi << ",\"mode\":4"
            << "}]}";
     }
     js << "]";
@@ -838,7 +844,7 @@ inline bool export_scene_kineta_json(const SceneT& scene, const std::string& pat
     js << "{\n"
        << "  \"version\": \"1.0\",\n"
        << "  \"meta\": {\n"
-       << "    \"generator\": \"AXM-BLENDER v6.0 Native Engine\",\n"
+       << "    \"generator\": \"AXM-BLENDER v7.0 Native Engine\",\n"
        << "    \"name\": \"" << esc_json(scene.name) << "\",\n"
        << "    \"object_count\": " << scene.objects.size() << ",\n"
        << "    \"instance_count\": " << scene.instances.size() << "\n"

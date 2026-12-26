@@ -11,6 +11,12 @@
 #include <cstring>
 #include <algorithm>
 #include <limits>
+#include <thread>
+#include <mutex>
+#include <condition_variable>
+#include <deque>
+#include <chrono>
+#include <csignal>
 
 namespace axm {
 
@@ -27,15 +33,19 @@ struct TemporalHistory {
     int width = 0;
     int height = 0;
     Camera prev_cam;
+    std::vector<Mat4> prev_world_mats;
     std::vector<Vec3> prev_hdr;
     std::vector<float> prev_depth;
+    std::vector<Vec3> prev_normal;
 
     void reset() {
         valid = false;
         width = 0;
         height = 0;
+        prev_world_mats.clear();
         prev_hdr.clear();
         prev_depth.clear();
+        prev_normal.clear();
     }
 };
 
@@ -106,14 +116,18 @@ inline bool trace_slice_ray(const Scene& sc, const SceneSlice& sl, const Ray& wr
     best.t = tmax;
     if (sl.tlas_nodes.empty()) return false;
 
-    int stack[64];
+    float root_t = 0.0f;
+    if (!sl.tlas_nodes[0].bounds.hit_dist(wr, 1e-4f, best.t, root_t)) return false;
+
+    struct StackItem { int idx; float t_enter; };
+    StackItem stack[64];
     int sp = 0;
-    stack[sp++] = 0;
+    stack[sp++] = {0, root_t};
 
     while (sp > 0) {
-        const TLASNode& node = sl.tlas_nodes[stack[--sp]];
-        float bt = 0.0f;
-        if (!node.bounds.hit_dist(wr, 1e-4f, best.t, bt)) continue;
+        const StackItem entry = stack[--sp];
+        if (entry.t_enter >= best.t) continue;
+        const TLASNode& node = sl.tlas_nodes[entry.idx];
         if (node.count > 0) {
             for (int i = 0; i < node.count; ++i) {
                 TLASRef ref = sl.tlas_order[node.left_or_first + i];
@@ -122,9 +136,11 @@ inline bool trace_slice_ray(const Scene& sc, const SceneSlice& sl, const Ray& wr
                 bool vis = ref.is_inst ? sl.instances[ref.index].cur_visible : (sl.cur_visible[oid] != 0);
                 if (!vis) continue;
 
+                const AABB& wb = ref.is_inst ? sl.instances[ref.index].world_bounds : sl.world_bounds[oid];
+                if (!wb.hit(wr, 1e-4f, best.t)) continue;
+
                 const SceneObject& obj = sc.objects[oid];
                 const Mat4& inv_m = ref.is_inst ? sl.instances[ref.index].inv_world_mat : sl.inv_world_mats[oid];
-                const AABB& wb = ref.is_inst ? sl.instances[ref.index].world_bounds : sl.world_bounds[oid];
                 int lod = allow_lod ? pick_distance_lod(obj, wb, wr.origin) : 0;
                 const BVH& blas = obj.get_lod_blas(lod);
                 const Mesh& mref = obj.get_lod_mesh(lod);
@@ -174,8 +190,23 @@ inline bool trace_slice_ray(const Scene& sc, const SceneSlice& sl, const Ray& wr
             }
         } else {
             int left = node.left_or_first;
-            stack[sp++] = left + 1;
-            stack[sp++] = left;
+            int right = left + 1;
+            float tl = 0.0f, tr_d = 0.0f;
+            bool hl = sl.tlas_nodes[left].bounds.hit_dist(wr, 1e-4f, best.t, tl);
+            bool hr_box = sl.tlas_nodes[right].bounds.hit_dist(wr, 1e-4f, best.t, tr_d);
+            if (hl && hr_box) {
+                if (tl < tr_d) {
+                    stack[sp++] = {right, tr_d};
+                    stack[sp++] = {left, tl};
+                } else {
+                    stack[sp++] = {left, tl};
+                    stack[sp++] = {right, tr_d};
+                }
+            } else if (hl) {
+                stack[sp++] = {left, tl};
+            } else if (hr_box) {
+                stack[sp++] = {right, tr_d};
+            }
         }
     }
     return best.hit;
@@ -183,12 +214,12 @@ inline bool trace_slice_ray(const Scene& sc, const SceneSlice& sl, const Ray& wr
 
 inline bool trace_slice_shadow(const Scene& sc, const SceneSlice& sl, const Ray& wr, float tmax) {
     if (sl.tlas_nodes.empty()) return false;
+    if (!sl.tlas_nodes[0].bounds.hit(wr, 1e-4f, tmax)) return false;
     int stack[64];
     int sp = 0;
     stack[sp++] = 0;
     while (sp > 0) {
         const TLASNode& node = sl.tlas_nodes[stack[--sp]];
-        if (!node.bounds.hit(wr, 1e-4f, tmax)) continue;
         if (node.count > 0) {
             for (int i = 0; i < node.count; ++i) {
                 TLASRef ref = sl.tlas_order[node.left_or_first + i];
@@ -196,6 +227,8 @@ inline bool trace_slice_shadow(const Scene& sc, const SceneSlice& sl, const Ray&
                 if (oid < 0 || oid >= static_cast<int>(sc.objects.size())) continue;
                 bool vis = ref.is_inst ? sl.instances[ref.index].cur_visible : (sl.cur_visible[oid] != 0);
                 if (!vis) continue;
+                const AABB& wb = ref.is_inst ? sl.instances[ref.index].world_bounds : sl.world_bounds[oid];
+                if (!wb.hit(wr, 1e-4f, tmax)) continue;
                 const SceneObject& obj = sc.objects[oid];
                 if (obj.mesh.mat.transmission > 0.7f) continue;
                 const Mat4& inv_m = ref.is_inst ? sl.instances[ref.index].inv_world_mat : sl.inv_world_mats[oid];
@@ -208,8 +241,9 @@ inline bool trace_slice_shadow(const Scene& sc, const SceneSlice& sl, const Ray&
             }
         } else {
             int left = node.left_or_first;
-            stack[sp++] = left + 1;
-            stack[sp++] = left;
+            int right = left + 1;
+            if (sl.tlas_nodes[right].bounds.hit(wr, 1e-4f, tmax)) stack[sp++] = right;
+            if (sl.tlas_nodes[left].bounds.hit(wr, 1e-4f, tmax)) stack[sp++] = left;
         }
     }
     return false;
@@ -231,6 +265,12 @@ inline Vec3 evaluate_scene_env(const Scene& sc, const Vec3& dir) {
         if (const TextureImage* env = sc.tex_cache.find(sc.hdri_env_map, false)) {
             return env->sample_equirect(dir) * hdri_tint * hdri_int;
         }
+    }
+    if (sc.sky_mode == SkyMode::Sun) {
+        return sample_physical_sky(dir, sc.sun_dir, sc.turbidity, false) * hdri_tint * (has_hdri ? hdri_int : 0.85f);
+    }
+    if (sc.sky_mode == SkyMode::Night) {
+        return sample_physical_sky(dir, sc.sun_dir, sc.turbidity, true) * hdri_tint * (has_hdri ? hdri_int : 0.90f);
     }
     if (sc.lights.empty() || has_hdri) {
         return sample_studio_hdri(dir) * hdri_tint * (has_hdri ? hdri_int : 0.78f);
@@ -477,6 +517,9 @@ struct PrimaryGuide {
     Vec3 normal{0, 1, 0};
     float depth = 500.0f;
     Vec3 albedo{0.1f, 0.1f, 0.1f};
+    int obj_idx = -1;
+    Vec3 world_pos{0, 0, 0};
+    Vec3 local_pos{0, 0, 0};
 };
 
 // Trace remaining bounces starting from an already-located mesh intersection (used by PathTrace AND Hybrid)
@@ -578,11 +621,14 @@ inline Vec3 shade_scene_surface_path(const Ray& primary_ray, const SceneHit& fir
 
         float spec_prob = std::clamp(0.5f * mat.metallic + 0.35f * (1.0f - rough) + 0.15f * F_view.x, 0.1f, 0.92f);
         if (rng.next_f32() < spec_prob) {
-            Vec3 h = sample_ggx_half(n, alpha, rng);
+            Vec3 h = sample_ggx_vndf(n, v, alpha, rng);
             Vec3 next_dir = reflect(-v, h);
-            if (dot(next_dir, n) <= 0.0f) break;
+            float ndl_b = dot(next_dir, n);
+            if (ndl_b <= 0.0f) break;
+            float k = ((rough + 1.0f) * (rough + 1.0f)) * 0.125f;
+            float g2_ratio = smith_g1(ndl_b, k);
             Vec3 F = fresnel_schlick(std::max(0.0f, dot(h, v)), f0);
-            throughput *= F / spec_prob;
+            throughput *= F * (g2_ratio / spec_prob);
             r = Ray(p + n * 4e-3f, next_dir);
         } else {
             Vec3 alb_indirect = (mat.subsurface > 0.05f) ? lerp(surf.albedo, mat.subsurface_color, mat.subsurface * 0.45f) : surf.albedo;
@@ -656,6 +702,9 @@ inline Vec3 trace_scene_path(Ray r, const Scene& sc, const SceneSlice& sl, int m
             out_guide->depth = floor_t;
             out_guide->normal = n;
             out_guide->albedo = floor_alb;
+            out_guide->obj_idx = -2;
+            out_guide->world_pos = p;
+            out_guide->local_pos = p;
         }
         Vec3 direct = eval_direct_lights(sc, sl, p, n, -r.dir, floor_alb, 0.0f, 0.65f, 0.0f, 0.0f, {0, 0, 0}, true, rng);
         radiance += throughput * direct;
@@ -679,12 +728,15 @@ inline Vec3 trace_scene_path(Ray r, const Scene& sc, const SceneSlice& sl, int m
         out_guide->depth = hit.t;
         out_guide->normal = (dot(r.dir, surf.normal) < 0.0f) ? surf.normal : -surf.normal;
         out_guide->albedo = surf.albedo;
+        out_guide->obj_idx = hit.obj_idx;
+        out_guide->world_pos = hit.world_point;
+        out_guide->local_pos = hit.local_point;
     }
     return radiance + throughput * shade_scene_surface_path(r, hit, sc, sl, max_bounces, rng, true);
 }
 
 // =====================================================================
-// Hyper-Speed Tiled Software Rasterizer & Hybrid Engine (+ Shadow Map + SSAO)
+// Hyper-Speed Visibility-Buffer Rasterizer + Hybrid Engine (+ Cache + SSAO + SSR)
 // =====================================================================
 namespace raster_detail {
 
@@ -704,13 +756,17 @@ struct ClipVertex {
     Vec2 uv;
 };
 
-struct ScreenTri {
-    int oid;
-    float sx[3], sy[3], inv_z[3];
+struct ClippedTriAttrs {
     Vec3 wp[3], lp[3], wn[3];
     Vec2 uv[3];
-    float area;
+    float inv_z[3];
+};
+
+struct FastTri {
+    float sx[3], sy[3], inv_z[3], area;
     int min_x, max_x, min_y, max_y;
+    int32_t draw_idx;
+    int32_t tri_idx; // >= 0: mesh tri index; < 0: -(clipped_attr_idx + 1)
 };
 
 inline bool project_cam_pt(const Camera& cam, int w, int h, const Vec3& cp, float& out_sx, float& out_sy) {
@@ -722,9 +778,10 @@ inline bool project_cam_pt(const Camera& cam, int w, int h, const Vec3& cp, floa
     return true;
 }
 
-inline void emit_clipped_tris(const Camera& cam, int w, int h, int oid,
+inline void emit_clipped_tris(const Camera& cam, int w, int h, int32_t draw_idx,
                               const ClipVertex& a, const ClipVertex& b, const ClipVertex& c,
-                              std::vector<ScreenTri>& out_tris) {
+                              std::vector<FastTri>& out_tris,
+                              std::vector<ClippedTriAttrs>& out_clipped) {
     const float znear = 0.06f;
     const ClipVertex* in_v[3] = {&a, &b, &c};
     ClipVertex poly[4];
@@ -758,17 +815,13 @@ inline void emit_clipped_tris(const Camera& cam, int w, int h, int oid,
 
     for (int ti = 1; ti + 1 < n_out; ++ti) {
         const ClipVertex* tv[3] = {&poly[0], &poly[ti], &poly[ti + 1]};
-        ScreenTri st{};
-        st.oid = oid;
+        FastTri st{};
+        st.draw_idx = draw_idx;
         bool ok = true;
         float fx0 = 1e9f, fx1 = -1e9f, fy0 = 1e9f, fy1 = -1e9f;
         for (int k = 0; k < 3; ++k) {
             if (!project_cam_pt(cam, w, h, tv[k]->cam_p, st.sx[k], st.sy[k])) { ok = false; break; }
             st.inv_z[k] = 1.0f / std::max(0.05f, tv[k]->cam_p.z);
-            st.wp[k] = tv[k]->world_p;
-            st.lp[k] = tv[k]->local_p;
-            st.wn[k] = tv[k]->world_n;
-            st.uv[k] = tv[k]->uv;
             fx0 = std::min(fx0, st.sx[k]); fx1 = std::max(fx1, st.sx[k]);
             fy0 = std::min(fy0, st.sy[k]); fy1 = std::max(fy1, st.sy[k]);
         }
@@ -780,14 +833,28 @@ inline void emit_clipped_tris(const Camera& cam, int w, int h, int oid,
         st.max_x = std::min(w - 1, static_cast<int>(std::ceil(fx1)));
         st.min_y = std::max(0, static_cast<int>(std::floor(fy0)));
         st.max_y = std::min(h - 1, static_cast<int>(std::ceil(fy1)));
-        if (st.min_x <= st.max_x && st.min_y <= st.max_y) out_tris.push_back(st);
+        if (st.min_x <= st.max_x && st.min_y <= st.max_y) {
+            ClippedTriAttrs ca;
+            for (int k = 0; k < 3; ++k) {
+                ca.wp[k] = tv[k]->world_p;
+                ca.lp[k] = tv[k]->local_p;
+                ca.wn[k] = tv[k]->world_n;
+                ca.uv[k] = tv[k]->uv;
+                ca.inv_z[k] = st.inv_z[k];
+            }
+            int cidx = static_cast<int>(out_clipped.size());
+            out_clipped.push_back(ca);
+            st.tri_idx = -(cidx + 1);
+            out_tris.push_back(st);
+        }
     }
 }
 
 struct GBuffer {
     int w = 0, h = 0;
-    std::vector<float> z_cam;     // positive z distance along cam.fwd
-    std::vector<int32_t> obj_idx; // -1 = sky, -2 = floor, >=0 = SceneObject index
+    std::vector<float> z_cam;
+    std::vector<int32_t> obj_idx;
+    std::vector<int32_t> inst_idx;
     std::vector<Vec3> world_pos;
     std::vector<Vec3> local_pos;
     std::vector<Vec2> uv;
@@ -795,6 +862,7 @@ struct GBuffer {
     void release() {
         std::vector<float>().swap(z_cam);
         std::vector<int32_t>().swap(obj_idx);
+        std::vector<int32_t>().swap(inst_idx);
         std::vector<Vec3>().swap(world_pos);
         std::vector<Vec3>().swap(local_pos);
         std::vector<Vec2>().swap(uv);
@@ -809,32 +877,26 @@ struct ShadowMap {
     bool valid = false;
 };
 
-inline void build_directional_shadow_map(const Scene& sc, const SceneSlice& sl,
-                                         const std::vector<DrawItem>& items, ShadowMap& sm) {
-    sm.res = 512;
-    sm.depth.assign(static_cast<size_t>(sm.res) * sm.res, 1e9f);
-    sm.dir = normalize(Vec3(-0.58f, -0.65f, -0.48f));
-    for (const auto& l : sc.lights) {
-        if (l.type == LightType::Sun) {
-            sm.dir = normalize(l.direction);
-            break;
-        } else if (l.type == LightType::Spot || l.type == LightType::AreaRect) {
-            sm.dir = normalize(sc.scene_bounds.center() - l.position);
-            break;
-        }
-    }
-    Vec3 ctr = sc.scene_bounds.center();
-    float diag = std::max(10.0f, length(sc.scene_bounds.extent()));
-    sm.ortho_half = diag * 0.65f;
-    sm.origin = ctr - sm.dir * (diag * 1.25f);
-    build_onb(sm.dir, sm.right, sm.up);
-    float inv_span = 1.0f / (2.0f * sm.ortho_half);
+struct ShadowCache {
+    bool valid = false;
+    Vec3 cached_dir{0, -1, 0};
+    float diag = 0.0f;
+    size_t num_static = 0;
+    ShadowMap static_sm;
+};
 
+inline void rasterize_shadow_items(const Scene& sc, const std::vector<DrawItem>& items, ShadowMap& sm,
+                                   bool only_static, bool only_dynamic) {
+    float inv_span = 1.0f / (2.0f * sm.ortho_half);
     size_t lim = std::min<size_t>(items.size(), 1200);
     for (size_t di = 0; di < lim; ++di) {
         const auto& it = items[di];
         const SceneObject& obj = sc.objects[it.oid];
         if (obj.mesh.mat.transmission > 0.7f) continue;
+        bool is_dyn = (it.inst_idx < 0) && (obj.anim.has_any() || obj.deforming || obj.skinned);
+        if (only_static && is_dyn) continue;
+        if (only_dynamic && !is_dyn) continue;
+
         const Mesh& m = obj.get_lod_mesh(std::min(2, it.lod + 1));
         std::vector<Vec3> lsp(m.verts.size());
         for (size_t vi = 0; vi < m.verts.size(); ++vi) {
@@ -851,25 +913,92 @@ inline void build_directional_shadow_map(const Scene& sc, const SceneSlice& sl,
             int x1 = std::min(sm.res - 1, static_cast<int>(std::ceil(std::max({a.x, b.x, c.x}))));
             int y0 = std::max(0, static_cast<int>(std::floor(std::min({a.y, b.y, c.y}))));
             int y1 = std::min(sm.res - 1, static_cast<int>(std::ceil(std::max({a.y, b.y, c.y}))));
+            if (x0 > x1 || y0 > y1) continue;
             float area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
             if (std::fabs(area) < 1e-4f) continue;
             float inv_a = 1.0f / area;
+
+            float dw0_dx = (b.y - c.y) * inv_a, dw0_dy = (c.x - b.x) * inv_a;
+            float dw1_dx = (c.y - a.y) * inv_a, dw1_dy = (a.x - c.x) * inv_a;
+            float dz_dx = dw0_dx * (a.z - c.z) + dw1_dx * (b.z - c.z);
+            float dz_dy = dw0_dy * (a.z - c.z) + dw1_dy * (b.z - c.z);
+
+            float cx0 = x0 + 0.5f, cy0 = y0 + 0.5f;
+            float w0_row = ((b.x - cx0) * (c.y - cy0) - (b.y - cy0) * (c.x - cx0)) * inv_a;
+            float w1_row = ((c.x - cx0) * (a.y - cy0) - (c.y - cy0) * (a.x - cx0)) * inv_a;
+            float z_row = c.z + w0_row * (a.z - c.z) + w1_row * (b.z - c.z);
+
             for (int py = y0; py <= y1; ++py) {
+                float w0 = w0_row, w1 = w1_row, z = z_row;
+                size_t r_off = static_cast<size_t>(py) * sm.res;
                 for (int px = x0; px <= x1; ++px) {
-                    float cx = px + 0.5f, cy = py + 0.5f;
-                    float w0 = ((b.x - cx) * (c.y - cy) - (b.y - cy) * (c.x - cx)) * inv_a;
-                    float w1 = ((c.x - cx) * (a.y - cy) - (c.y - cy) * (a.x - cx)) * inv_a;
-                    float w2 = 1.0f - w0 - w1;
-                    if (w0 >= -1e-4f && w1 >= -1e-4f && w2 >= -1e-4f) {
-                        float z = w0 * a.z + w1 * b.z + w2 * c.z;
-                        size_t idx = static_cast<size_t>(py) * sm.res + px;
-                        if (z < sm.depth[idx]) sm.depth[idx] = z;
+                    if (w0 >= -1e-4f && w1 >= -1e-4f && (w0 + w1) <= 1.0001f) {
+                        if (z < sm.depth[r_off + px]) sm.depth[r_off + px] = z;
                     }
+                    w0 += dw0_dx; w1 += dw1_dx; z += dz_dx;
                 }
+                w0_row += dw0_dy; w1_row += dw1_dy; z_row += dz_dy;
             }
         }
     }
+}
+
+inline void build_directional_shadow_map(const Scene& sc, const SceneSlice& sl,
+                                         const std::vector<DrawItem>& items, ShadowMap& sm,
+                                         ShadowCache* cache = nullptr) {
     (void)sl;
+    Vec3 sdir = normalize(Vec3(-0.58f, -0.65f, -0.48f));
+    for (const auto& l : sc.lights) {
+        if (l.type == LightType::Sun) {
+            sdir = normalize(l.direction);
+            break;
+        } else if (l.type == LightType::Spot || l.type == LightType::AreaRect) {
+            sdir = normalize(sc.scene_bounds.center() - l.position);
+            break;
+        }
+    }
+    Vec3 ctr = sc.scene_bounds.center();
+    float diag = std::max(10.0f, length(sc.scene_bounds.extent()));
+
+    size_t static_cnt = 0;
+    for (const auto& it : items) {
+        const SceneObject& obj = sc.objects[it.oid];
+        bool is_dyn = (it.inst_idx < 0) && (obj.anim.has_any() || obj.deforming || obj.skinned);
+        if (!is_dyn) static_cnt++;
+    }
+
+    if (cache) {
+        bool same = cache->valid &&
+                    dot(cache->cached_dir, sdir) > 0.9999f &&
+                    std::fabs(cache->diag - diag) < 0.05f &&
+                    cache->num_static == static_cnt;
+        if (!same) {
+            cache->static_sm.res = 384;
+            cache->static_sm.depth.assign(384u * 384u, 1e9f);
+            cache->static_sm.dir = sdir;
+            cache->static_sm.ortho_half = diag * 0.65f;
+            cache->static_sm.origin = ctr - sdir * (diag * 1.25f);
+            build_onb(cache->static_sm.dir, cache->static_sm.right, cache->static_sm.up);
+            rasterize_shadow_items(sc, items, cache->static_sm, true, false);
+            cache->static_sm.valid = true;
+            cache->valid = true;
+            cache->cached_dir = sdir;
+            cache->diag = diag;
+            cache->num_static = static_cnt;
+        }
+        sm = cache->static_sm;
+        rasterize_shadow_items(sc, items, sm, false, true);
+        sm.valid = true;
+        return;
+    }
+
+    sm.res = 384;
+    sm.depth.assign(static_cast<size_t>(sm.res) * sm.res, 1e9f);
+    sm.dir = sdir;
+    sm.ortho_half = diag * 0.65f;
+    sm.origin = ctr - sm.dir * (diag * 1.25f);
+    build_onb(sm.dir, sm.right, sm.up);
+    rasterize_shadow_items(sc, items, sm, false, false);
     sm.valid = true;
 }
 
@@ -900,20 +1029,33 @@ inline float sample_shadow_pcf(const ShadowMap& sm, const Vec3& wp) {
 inline void render_scene_raster_or_hybrid(const Scene& sc, const SceneSlice& sl, const RenderSettings& cfg,
                                           int w, int h, std::vector<Vec3>& out_hdr,
                                           std::vector<Vec3>& out_gnorm, std::vector<float>& out_gdepth,
-                                          std::vector<Vec3>& out_galb, RenderStats* stats = nullptr) {
+                                          std::vector<Vec3>& out_galb,
+                                          std::vector<Vec2>* out_mv_px = nullptr,
+                                          const TemporalHistory* prev_hist = nullptr,
+                                          RenderStats* stats = nullptr,
+                                          raster_detail::ShadowCache* shadow_cache = nullptr) {
     size_t npix = static_cast<size_t>(w) * h;
-    out_hdr.assign(npix, Vec3(0, 0, 0));
-    out_gnorm.assign(npix, Vec3(0, 1, 0));
-    out_gdepth.assign(npix, 500.0f);
-    out_galb.assign(npix, Vec3(0, 0, 0));
+    out_hdr.resize(npix);
+    out_gnorm.resize(npix);
+    out_gdepth.resize(npix);
+    out_galb.resize(npix);
+    if (out_mv_px) out_mv_px->assign(npix, {0.0f, 0.0f});
 
     raster_detail::GBuffer gb;
     gb.w = w; gb.h = h;
     gb.z_cam.assign(npix, 1e9f);
     gb.obj_idx.assign(npix, -1);
-    gb.world_pos.assign(npix, {0, 0, 0});
-    gb.local_pos.assign(npix, {0, 0, 0});
-    gb.uv.assign(npix, {0.5f, 0.5f});
+    gb.inst_idx.assign(npix, -1);
+    gb.world_pos.resize(npix);
+    gb.local_pos.resize(npix);
+    gb.uv.resize(npix);
+
+    // Visibility-buffer storage (lean cache-friendly per-pixel arrays)
+    std::vector<float> gb_inv_z(npix, 0.0f);
+    std::vector<int32_t> gb_draw(npix, -1);
+    std::vector<int32_t> gb_tri(npix, 0);
+    std::vector<float> gb_w0(npix, 0.0f);
+    std::vector<float> gb_w1(npix, 0.0f);
 
     Frustum frustum = sl.cam.get_frustum(0.05f, 5000.0f);
     std::vector<raster_detail::DrawItem> items;
@@ -948,33 +1090,43 @@ inline void render_scene_raster_or_hybrid(const Scene& sc, const SceneSlice& sl,
         stats->lod2_used = lod_cnt[2];
     }
 
-    // Batched Tiled Software G-Buffer Rasterizer (bounded peak memory for 10,000+ instances)
+    // Batched Tiled Visibility-Buffer Rasterizer (incremental edge equations + backface culling + early-Z)
     constexpr int TILE = 32;
     int tx_count = (w + TILE - 1) / TILE;
     int ty_count = (h + TILE - 1) / TILE;
     int ntiles = tx_count * ty_count;
     constexpr size_t BATCH = 256;
+    std::vector<raster_detail::ClippedTriAttrs> all_clipped;
 
     for (size_t b0 = 0; b0 < items.size(); b0 += BATCH) {
         size_t b1 = std::min(items.size(), b0 + BATCH);
         size_t bcnt = b1 - b0;
-        std::vector<std::vector<raster_detail::ScreenTri>> per_item_tris(bcnt);
+        std::vector<std::vector<raster_detail::FastTri>> per_item_tris(bcnt);
+        std::vector<std::vector<raster_detail::ClippedTriAttrs>> per_item_clipped(bcnt);
 
         #pragma omp parallel for schedule(dynamic, 4)
         for (size_t bi = 0; bi < bcnt; ++bi) {
-            const auto& it = items[b0 + bi];
+            int32_t draw_idx = static_cast<int32_t>(b0 + bi);
+            const auto& it = items[draw_idx];
             const SceneObject& obj = sc.objects[it.oid];
             const Mesh& m = obj.get_lod_mesh(it.lod);
             const BVH& bl = obj.get_lod_blas(it.lod);
             bool has_uv = (m.uvs.size() == m.verts.size());
             bool has_sn = (bl.smooth_normals.size() == m.tris.size() * 3);
+            bool cull_back = (obj.mesh.mat.transmission < 0.05f) && !obj.deforming && !obj.cloth.enabled;
 
             std::vector<Vec3> wps(m.verts.size()), cps(m.verts.size());
+            std::vector<float> sx(m.verts.size()), sy(m.verts.size()), iz(m.verts.size());
             for (size_t vi = 0; vi < m.verts.size(); ++vi) {
                 Vec3 wp = it.world_mat.transform_point(m.verts[vi]);
                 wps[vi] = wp;
                 Vec3 rel = wp - sl.cam.origin;
-                cps[vi] = {dot(rel, sl.cam.right), dot(rel, sl.cam.cam_up), dot(rel, sl.cam.fwd)};
+                Vec3 cp{dot(rel, sl.cam.right), dot(rel, sl.cam.cam_up), dot(rel, sl.cam.fwd)};
+                cps[vi] = cp;
+                if (cp.z > 0.06f) {
+                    raster_detail::project_cam_pt(sl.cam, w, h, cp, sx[vi], sy[vi]);
+                    iz[vi] = 1.0f / cp.z;
+                }
             }
 
             per_item_tris[bi].reserve(m.tris.size());
@@ -983,32 +1135,74 @@ inline void render_scene_raster_or_hybrid(const Scene& sc, const SceneSlice& sl,
                 const Vec3& c0 = cps[tr[0]], & c1 = cps[tr[1]], & c2 = cps[tr[2]];
                 if (c0.z <= 0.06f && c1.z <= 0.06f && c2.z <= 0.06f) continue;
 
-                Vec3 fn = normalize(cross(wps[tr[1]] - wps[tr[0]], wps[tr[2]] - wps[tr[0]]));
-                Vec3 wn0 = has_sn ? it.inv_mat.transform_normal_from_inv(bl.smooth_normals[ti * 3 + 0]) : fn;
-                Vec3 wn1 = has_sn ? it.inv_mat.transform_normal_from_inv(bl.smooth_normals[ti * 3 + 1]) : fn;
-                Vec3 wn2 = has_sn ? it.inv_mat.transform_normal_from_inv(bl.smooth_normals[ti * 3 + 2]) : fn;
+                Vec3 e1 = wps[tr[1]] - wps[tr[0]];
+                Vec3 e2 = wps[tr[2]] - wps[tr[0]];
+                Vec3 fn_raw = cross(e1, e2);
+                if (cull_back && dot(fn_raw, wps[tr[0]] - sl.cam.origin) >= 0.0f) continue;
 
-                raster_detail::ClipVertex va{c0, wps[tr[0]], m.verts[tr[0]], wn0, has_uv ? m.uvs[tr[0]] : Vec2{0.5f, 0.5f}};
-                raster_detail::ClipVertex vb{c1, wps[tr[1]], m.verts[tr[1]], wn1, has_uv ? m.uvs[tr[1]] : Vec2{0.5f, 0.5f}};
-                raster_detail::ClipVertex vc{c2, wps[tr[2]], m.verts[tr[2]], wn2, has_uv ? m.uvs[tr[2]] : Vec2{0.5f, 0.5f}};
-                raster_detail::emit_clipped_tris(sl.cam, w, h, it.oid, va, vb, vc, per_item_tris[bi]);
+                if (c0.z > 0.06f && c1.z > 0.06f && c2.z > 0.06f) {
+                    float fx0 = std::min({sx[tr[0]], sx[tr[1]], sx[tr[2]]});
+                    float fx1 = std::max({sx[tr[0]], sx[tr[1]], sx[tr[2]]});
+                    float fy0 = std::min({sy[tr[0]], sy[tr[1]], sy[tr[2]]});
+                    float fy1 = std::max({sy[tr[0]], sy[tr[1]], sy[tr[2]]});
+                    if (fx1 < 0.0f || fy1 < 0.0f || fx0 >= w || fy0 >= h) continue;
+                    float area = (sx[tr[1]] - sx[tr[0]]) * (sy[tr[2]] - sy[tr[0]]) -
+                                 (sy[tr[1]] - sy[tr[0]]) * (sx[tr[2]] - sx[tr[0]]);
+                    if (std::fabs(area) < 1e-4f) continue;
+                    int mx0 = std::max(0, static_cast<int>(std::floor(fx0)));
+                    int mx1 = std::min(w - 1, static_cast<int>(std::ceil(fx1)));
+                    int my0 = std::max(0, static_cast<int>(std::floor(fy0)));
+                    int my1 = std::min(h - 1, static_cast<int>(std::ceil(fy1)));
+                    if (mx0 <= mx1 && my0 <= my1) {
+                        raster_detail::FastTri st{};
+                        st.sx[0] = sx[tr[0]]; st.sx[1] = sx[tr[1]]; st.sx[2] = sx[tr[2]];
+                        st.sy[0] = sy[tr[0]]; st.sy[1] = sy[tr[1]]; st.sy[2] = sy[tr[2]];
+                        st.inv_z[0] = iz[tr[0]]; st.inv_z[1] = iz[tr[1]]; st.inv_z[2] = iz[tr[2]];
+                        st.area = area;
+                        st.min_x = mx0; st.max_x = mx1; st.min_y = my0; st.max_y = my1;
+                        st.draw_idx = draw_idx;
+                        st.tri_idx = static_cast<int32_t>(ti);
+                        per_item_tris[bi].push_back(st);
+                    }
+                } else {
+                    Vec3 fn = normalize(fn_raw);
+                    Vec3 wn0 = has_sn ? it.inv_mat.transform_normal_from_inv(bl.smooth_normals[ti * 3 + 0]) : fn;
+                    Vec3 wn1 = has_sn ? it.inv_mat.transform_normal_from_inv(bl.smooth_normals[ti * 3 + 1]) : fn;
+                    Vec3 wn2 = has_sn ? it.inv_mat.transform_normal_from_inv(bl.smooth_normals[ti * 3 + 2]) : fn;
+                    raster_detail::ClipVertex va{c0, wps[tr[0]], m.verts[tr[0]], wn0, has_uv ? m.uvs[tr[0]] : Vec2{0.5f, 0.5f}};
+                    raster_detail::ClipVertex vb{c1, wps[tr[1]], m.verts[tr[1]], wn1, has_uv ? m.uvs[tr[1]] : Vec2{0.5f, 0.5f}};
+                    raster_detail::ClipVertex vc{c2, wps[tr[2]], m.verts[tr[2]], wn2, has_uv ? m.uvs[tr[2]] : Vec2{0.5f, 0.5f}};
+                    raster_detail::emit_clipped_tris(sl.cam, w, h, draw_idx, va, vb, vc,
+                                                     per_item_tris[bi], per_item_clipped[bi]);
+                }
             }
         }
 
-        // Flatten & tile-bin batch triangles
-        std::vector<const raster_detail::ScreenTri*> batch_tris;
+        // Remap clipped attribute indices from per-item local to global all_clipped and flatten FastTris
+        std::vector<raster_detail::FastTri> batch_tris;
         size_t total_bt = 0;
         for (const auto& v : per_item_tris) total_bt += v.size();
         batch_tris.reserve(total_bt);
-        for (const auto& v : per_item_tris) {
-            for (const auto& st : v) batch_tris.push_back(&st);
+
+        for (size_t bi = 0; bi < bcnt; ++bi) {
+            int32_t clip_base = static_cast<int32_t>(all_clipped.size());
+            if (!per_item_clipped[bi].empty()) {
+                all_clipped.insert(all_clipped.end(), per_item_clipped[bi].begin(), per_item_clipped[bi].end());
+            }
+            for (auto st : per_item_tris[bi]) {
+                if (st.tri_idx < 0) {
+                    int32_t local_cidx = -(st.tri_idx + 1);
+                    st.tri_idx = -(clip_base + local_cidx + 1);
+                }
+                batch_tris.push_back(st);
+            }
         }
 
         std::vector<std::vector<int>> tile_bins(ntiles);
         for (size_t tidx = 0; tidx < batch_tris.size(); ++tidx) {
-            const auto* st = batch_tris[tidx];
-            int tx0 = st->min_x / TILE, tx1 = st->max_x / TILE;
-            int ty0 = st->min_y / TILE, ty1 = st->max_y / TILE;
+            const auto& st = batch_tris[tidx];
+            int tx0 = st.min_x / TILE, tx1 = st.max_x / TILE;
+            int ty0 = st.min_y / TILE, ty1 = st.max_y / TILE;
             for (int ty = ty0; ty <= ty1; ++ty) {
                 for (int tx = tx0; tx <= tx1; ++tx) {
                     tile_bins[ty * tx_count + tx].push_back(static_cast<int>(tidx));
@@ -1027,113 +1221,234 @@ inline void render_scene_raster_or_hybrid(const Scene& sc, const SceneSlice& sl,
             int y1 = std::min(h, y0 + TILE) - 1;
 
             for (int bti : bin) {
-                const auto& st = *batch_tris[bti];
+                const auto& st = batch_tris[bti];
                 int rx0 = std::max(x0, st.min_x), rx1 = std::min(x1, st.max_x);
                 int ry0 = std::max(y0, st.min_y), ry1 = std::min(y1, st.max_y);
                 float inv_a = 1.0f / st.area;
 
-                for (int py = ry0; py <= ry1; ++py) {
-                    float cy = py + 0.5f;
-                    for (int px = rx0; px <= rx1; ++px) {
-                        float cx = px + 0.5f;
-                        float w0 = ((st.sx[1] - cx) * (st.sy[2] - cy) - (st.sy[1] - cy) * (st.sx[2] - cx)) * inv_a;
-                        float w1 = ((st.sx[2] - cx) * (st.sy[0] - cy) - (st.sy[2] - cy) * (st.sx[0] - cx)) * inv_a;
-                        float w2 = 1.0f - w0 - w1;
-                        if (w0 < -1e-4f || w1 < -1e-4f || w2 < -1e-4f) continue;
+                float dw0_dx = (st.sy[1] - st.sy[2]) * inv_a;
+                float dw0_dy = (st.sx[2] - st.sx[1]) * inv_a;
+                float dw1_dx = (st.sy[2] - st.sy[0]) * inv_a;
+                float dw1_dy = (st.sx[0] - st.sx[2]) * inv_a;
+                float iz0 = st.inv_z[0], iz1 = st.inv_z[1], iz2 = st.inv_z[2];
+                float diz_dx = dw0_dx * (iz0 - iz2) + dw1_dx * (iz1 - iz2);
+                float diz_dy = dw0_dy * (iz0 - iz2) + dw1_dy * (iz1 - iz2);
 
-                        float iz = w0 * st.inv_z[0] + w1 * st.inv_z[1] + w2 * st.inv_z[2];
-                        if (iz <= 1e-6f) continue;
-                        float z_cam = 1.0f / iz;
-                        size_t pidx = static_cast<size_t>(py) * w + px;
-                        if (z_cam < gb.z_cam[pidx]) {
-                            float bw0 = (w0 * st.inv_z[0]) * z_cam;
-                            float bw1 = (w1 * st.inv_z[1]) * z_cam;
-                            float bw2 = 1.0f - bw0 - bw1;
-                            gb.z_cam[pidx] = z_cam;
-                            gb.obj_idx[pidx] = st.oid;
-                            gb.world_pos[pidx] = st.wp[0] * bw0 + st.wp[1] * bw1 + st.wp[2] * bw2;
-                            gb.local_pos[pidx] = st.lp[0] * bw0 + st.lp[1] * bw1 + st.lp[2] * bw2;
-                            gb.uv[pidx] = {st.uv[0].x * bw0 + st.uv[1].x * bw1 + st.uv[2].x * bw2,
-                                           st.uv[0].y * bw0 + st.uv[1].y * bw1 + st.uv[2].y * bw2};
-                            out_gnorm[pidx] = normalize(st.wn[0] * bw0 + st.wn[1] * bw1 + st.wn[2] * bw2);
+                float cx0 = rx0 + 0.5f, cy0 = ry0 + 0.5f;
+                float w0_row = ((st.sx[1] - cx0) * (st.sy[2] - cy0) - (st.sy[1] - cy0) * (st.sx[2] - cx0)) * inv_a;
+                float w1_row = ((st.sx[2] - cx0) * (st.sy[0] - cy0) - (st.sy[2] - cy0) * (st.sx[0] - cx0)) * inv_a;
+                float iz_row = iz2 + w0_row * (iz0 - iz2) + w1_row * (iz1 - iz2);
+
+                for (int py = ry0; py <= ry1; ++py) {
+                    float w0 = w0_row, w1 = w1_row, iz = iz_row;
+                    size_t row_off = static_cast<size_t>(py) * w;
+                    for (int px = rx0; px <= rx1; ++px) {
+                        if (w0 >= -1e-4f && w1 >= -1e-4f && (w0 + w1) <= 1.0001f) {
+                            size_t pidx = row_off + px;
+                            if (iz > 1e-6f && iz > gb_inv_z[pidx]) {
+                                gb_inv_z[pidx] = iz;
+                                gb_draw[pidx] = st.draw_idx;
+                                gb_tri[pidx] = st.tri_idx;
+                                gb_w0[pidx] = w0;
+                                gb_w1[pidx] = w1;
+                            }
                         }
+                        w0 += dw0_dx;
+                        w1 += dw1_dx;
+                        iz += diz_dx;
                     }
+                    w0_row += dw0_dy;
+                    w1_row += dw1_dy;
+                    iz_row += diz_dy;
                 }
             }
         }
     }
 
-    // Build shadow map for pure Raster mode
+    // Resolve winning visible Visibility-Buffer pixels -> Full G-Buffer Attributes (0 wasted overdraw math!)
+    #pragma omp parallel for schedule(static)
+    for (int py = 0; py < h; ++py) {
+        size_t row_off = static_cast<size_t>(py) * w;
+        for (int px = 0; px < w; ++px) {
+            size_t pidx = row_off + px;
+            int32_t did = gb_draw[pidx];
+            if (did < 0) continue;
+
+            float z_cam = 1.0f / std::max(1e-6f, gb_inv_z[pidx]);
+            float w0 = gb_w0[pidx];
+            float w1 = gb_w1[pidx];
+            int32_t ti = gb_tri[pidx];
+            const auto& it = items[did];
+            gb.z_cam[pidx] = z_cam;
+            gb.obj_idx[pidx] = it.oid;
+            gb.inst_idx[pidx] = it.inst_idx;
+
+            if (ti < 0) {
+                const auto& ca = all_clipped[static_cast<size_t>(-(ti + 1))];
+                float bw0 = (w0 * ca.inv_z[0]) * z_cam;
+                float bw1 = (w1 * ca.inv_z[1]) * z_cam;
+                float bw2 = 1.0f - bw0 - bw1;
+                gb.world_pos[pidx] = ca.wp[0] * bw0 + ca.wp[1] * bw1 + ca.wp[2] * bw2;
+                gb.local_pos[pidx] = ca.lp[0] * bw0 + ca.lp[1] * bw1 + ca.lp[2] * bw2;
+                gb.uv[pidx] = {ca.uv[0].x * bw0 + ca.uv[1].x * bw1 + ca.uv[2].x * bw2,
+                               ca.uv[0].y * bw0 + ca.uv[1].y * bw1 + ca.uv[2].y * bw2};
+                out_gnorm[pidx] = normalize(ca.wn[0] * bw0 + ca.wn[1] * bw1 + ca.wn[2] * bw2);
+            } else {
+                const SceneObject& obj = sc.objects[it.oid];
+                const Mesh& m = obj.get_lod_mesh(it.lod);
+                const BVH& bl = obj.get_lod_blas(it.lod);
+                const auto& tr = m.tris[ti];
+
+                Vec3 wp0 = it.world_mat.transform_point(m.verts[tr[0]]);
+                Vec3 wp1 = it.world_mat.transform_point(m.verts[tr[1]]);
+                Vec3 wp2 = it.world_mat.transform_point(m.verts[tr[2]]);
+                float iz0 = 1.0f / std::max(0.05f, dot(wp0 - sl.cam.origin, sl.cam.fwd));
+                float iz1 = 1.0f / std::max(0.05f, dot(wp1 - sl.cam.origin, sl.cam.fwd));
+
+                float bw0 = (w0 * iz0) * z_cam;
+                float bw1 = (w1 * iz1) * z_cam;
+                float bw2 = 1.0f - bw0 - bw1;
+
+                gb.world_pos[pidx] = wp0 * bw0 + wp1 * bw1 + wp2 * bw2;
+                gb.local_pos[pidx] = m.verts[tr[0]] * bw0 + m.verts[tr[1]] * bw1 + m.verts[tr[2]] * bw2;
+                if (m.uvs.size() == m.verts.size()) {
+                    gb.uv[pidx] = {m.uvs[tr[0]].x * bw0 + m.uvs[tr[1]].x * bw1 + m.uvs[tr[2]].x * bw2,
+                                   m.uvs[tr[0]].y * bw0 + m.uvs[tr[1]].y * bw1 + m.uvs[tr[2]].y * bw2};
+                }
+                if (bl.smooth_normals.size() == m.tris.size() * 3) {
+                    Vec3 ln = normalize(bl.smooth_normals[ti * 3 + 0] * bw0 +
+                                        bl.smooth_normals[ti * 3 + 1] * bw1 +
+                                        bl.smooth_normals[ti * 3 + 2] * bw2);
+                    out_gnorm[pidx] = it.inv_mat.transform_normal_from_inv(ln);
+                } else {
+                    out_gnorm[pidx] = normalize(cross(wp1 - wp0, wp2 - wp0));
+                }
+            }
+        }
+    }
+    std::vector<float>().swap(gb_inv_z);
+    std::vector<int32_t>().swap(gb_draw);
+    std::vector<int32_t>().swap(gb_tri);
+    std::vector<float>().swap(gb_w0);
+    std::vector<float>().swap(gb_w1);
+
+    // Build shadow map (cached for static geometry across video frames) for pure Raster mode
     raster_detail::ShadowMap sm;
     if (cfg.engine == RenderEngine::Raster) {
-        raster_detail::build_directional_shadow_map(sc, sl, items, sm);
+        raster_detail::build_directional_shadow_map(sc, sl, items, sm, shadow_cache);
     }
 
-    // Analytical floor fill + Tiled shading pass (using ComputeBackend tile dispatch!)
+    // Pass 1: Surface Shading + Floor + Sky + Motion Vectors + 6-tap SSAO
     bool is_hybrid = (cfg.engine == RenderEngine::Hybrid);
-    int ssao_radius = 4;
+    bool want_mv = (out_mv_px != nullptr) && (prev_hist != nullptr) && prev_hist->valid;
+    bool have_prev_mats = want_mv && (prev_hist->prev_world_mats.size() == sc.objects.size());
     static const int SSAO_OFF[6][2] = {{3, 1}, {-3, -1}, {1, -3}, {-1, 3}, {4, -2}, {-4, 2}};
 
-    ComputeBackend::dispatch_2d_tiles(w, h, TILE, [&](int tx0, int ty0, int tx1, int ty1) {
-        Rng rng(static_cast<uint64_t>(ty0 * 977 + tx0 + 13) * 2654435761ULL, static_cast<uint64_t>(std::max(1, cfg.samples)));
-        for (int py = ty0; py < ty1; ++py) {
-            for (int px = tx0; px < tx1; ++px) {
-                size_t pidx = static_cast<size_t>(py) * w + px;
-                float su = (px + 0.5f) / static_cast<float>(w);
-                float sv = 1.0f - (py + 0.5f) / static_cast<float>(h);
-                Ray r = sl.cam.get_ray(su, sv);
+    // Track roughness/metallic mask for optional Raster SSR Pass 2
+    std::vector<uint8_t> ssr_mask(is_hybrid ? 0 : npix, 0);
+    float inv_w_px = 1.0f / static_cast<float>(w);
+    float inv_h_px = 1.0f / static_cast<float>(h);
+    Vec3 dx_ray = sl.cam.horizontal * inv_w_px;
 
-                int oid = gb.obj_idx[pidx];
-                float floor_t = 1e20f;
-                bool hit_floor = false;
-                if (oid < 0 && sc.show_floor && std::fabs(r.dir.y) > 1e-6f) {
-                    float t = (sc.floor_y - r.origin.y) / r.dir.y;
-                    if (t > 1e-3f && t < 600.0f) {
-                        floor_t = t;
-                        hit_floor = true;
-                        oid = -2;
-                    }
+    // Precompute environment lookup flags once per frame
+    bool env_has_hdri = false;
+    Vec3 env_hdri_tint(1, 1, 1);
+    float env_hdri_int = 1.0f;
+    for (const auto& l : sc.lights) {
+        if (l.type == LightType::StudioHDRI) {
+            env_has_hdri = true;
+            env_hdri_tint = l.color;
+            env_hdri_int = l.intensity;
+            break;
+        }
+    }
+    const TextureImage* env_map = !sc.hdri_env_map.empty() ? sc.tex_cache.find(sc.hdri_env_map, false) : nullptr;
+    auto eval_env_fast = [&](const Vec3& d) -> Vec3 {
+        if (env_map) return env_map->sample_equirect(d) * env_hdri_tint * env_hdri_int;
+        if (sc.sky_mode == SkyMode::Sun) return sample_physical_sky(d, sc.sun_dir, sc.turbidity, false) * env_hdri_tint * (env_has_hdri ? env_hdri_int : 0.85f);
+        if (sc.sky_mode == SkyMode::Night) return sample_physical_sky(d, sc.sun_dir, sc.turbidity, true) * env_hdri_tint * (env_has_hdri ? env_hdri_int : 0.90f);
+        if (sc.lights.empty() || env_has_hdri) return sample_studio_hdri(d) * env_hdri_tint * (env_has_hdri ? env_hdri_int : 0.78f);
+        float t = std::clamp(d.y * 0.5f + 0.5f, 0.0f, 1.0f);
+        return lerp(Vec3(0.03f, 0.035f, 0.05f), Vec3(0.11f, 0.13f, 0.18f), t);
+    };
+
+    Vec3 scene_ext = sc.scene_bounds.extent();
+    float floor_grid_step = std::max(4.0f, std::round(std::max(scene_ext.x, scene_ext.z) * 0.125f));
+    float floor_inv_gs = 1.0f / floor_grid_step;
+    float floor_fade_d = std::max(25.0f, floor_grid_step * 18.0f);
+    float floor_inv_fade_d2 = 1.0f / (floor_fade_d * floor_fade_d);
+
+    #pragma omp parallel for schedule(static)
+    for (int py = 0; py < h; ++py) {
+        Rng rng(static_cast<uint64_t>(py * 977 + 13) * 2654435761ULL, static_cast<uint64_t>(std::max(1, cfg.samples)));
+        float sv = 1.0f - (py + 0.5f) * inv_h_px;
+        Vec3 row_vec = (sl.cam.lower_left + sl.cam.vertical * sv - sl.cam.origin) + dx_ray * 0.5f;
+        size_t row_off = static_cast<size_t>(py) * w;
+
+        for (int px = 0; px < w; ++px) {
+            size_t pidx = row_off + px;
+            Vec3 rdir = normalize(row_vec);
+            row_vec += dx_ray;
+            Ray r(sl.cam.origin, rdir);
+
+            int oid = gb.obj_idx[pidx];
+            float floor_t = 1e20f;
+            bool hit_floor = false;
+            if (oid < 0 && sc.show_floor && std::fabs(r.dir.y) > 1e-6f) {
+                float t = (sc.floor_y - r.origin.y) / r.dir.y;
+                if (t > 1e-3f && t < 600.0f) {
+                    floor_t = t;
+                    hit_floor = true;
+                    oid = -2;
                 }
+            }
 
-                float closest_t = (oid >= 0) ? length(gb.world_pos[pidx] - r.origin) : (hit_floor ? floor_t : 160.0f);
-                Vec3 p_glow = trace_particles_glow(sl, r, closest_t);
-                Vec3 vol_inscatter{0, 0, 0};
-                float vol_trans = 1.0f;
-                if (sc.fog.enabled || (sc.fluid.enabled && !sl.cur_fluid.density.empty())) {
-                    accumulate_volumetric_fog(sc, sl, r, closest_t, rng, vol_inscatter, vol_trans, is_hybrid);
+            float closest_t = (oid >= 0) ? length(gb.world_pos[pidx] - r.origin) : (hit_floor ? floor_t : 160.0f);
+
+            if (want_mv && oid != -1) {
+                Vec3 prev_wp = (oid >= 0) ? gb.world_pos[pidx] : (r.origin + r.dir * floor_t);
+                if (oid >= 0 && gb.inst_idx[pidx] < 0 && have_prev_mats) {
+                    prev_wp = prev_hist->prev_world_mats[oid].transform_point(gb.local_pos[pidx]);
                 }
+                float pu = 0.0f, pv = 0.0f, pd = 0.0f;
+                if (prev_hist->prev_cam.project_world_to_uv(prev_wp, pu, pv, pd)) {
+                    float prev_px = pu * w;
+                    float prev_py = (1.0f - pv) * h;
+                    (*out_mv_px)[pidx] = {(px + 0.5f) - prev_px, (py + 0.5f) - prev_py};
+                }
+            }
 
-                Vec3 pixel_col(0, 0, 0);
-                if (oid == -1) {
-                    Vec3 env = evaluate_scene_env(sc, r.dir);
-                    pixel_col = p_glow + vol_inscatter + env * vol_trans;
-                    out_gnorm[pidx] = -r.dir;
-                    out_gdepth[pidx] = 500.0f;
-                    out_galb[pidx] = clamp01(env);
-                } else if (oid == -2) {
+            Vec3 pixel_col(0, 0, 0);
+            if (oid == -1) {
+                Vec3 env = eval_env_fast(r.dir);
+                pixel_col = env;
+                out_gnorm[pidx] = -r.dir;
+                out_gdepth[pidx] = 500.0f;
+                out_galb[pidx] = clamp01(env);
+            } else if (oid == -2) {
                     Vec3 p = r.origin + r.dir * floor_t;
                     Vec3 n(0, 1, 0);
-                    Vec3 ext = sc.scene_bounds.extent();
-                    float grid_step = std::max(4.0f, std::round(std::max(ext.x, ext.z) / 8.0f));
-                    float gx = std::fabs(std::fmod(std::fabs(p.x) + grid_step * 0.5f, grid_step) - grid_step * 0.5f);
-                    float gz = std::fabs(std::fmod(std::fabs(p.z) + grid_step * 0.5f, grid_step) - grid_step * 0.5f);
-                    float dist_fade = std::exp(-length(Vec3(p.x, 0, p.z)) / std::max(25.0f, grid_step * 18.0f));
-                    bool on_line = (gx < grid_step * 0.02f || gz < grid_step * 0.02f);
+                    float fx = p.x * floor_inv_gs;
+                    float fz = p.z * floor_inv_gs;
+                    float gx = std::fabs(fx - std::round(fx));
+                    float gz = std::fabs(fz - std::round(fz));
+                    float dist_fade = 1.0f / (1.0f + (p.x * p.x + p.z * p.z) * floor_inv_fade_d2);
+                    bool on_line = (gx < 0.02f || gz < 0.02f);
                     Vec3 floor_alb = on_line ? (sc.floor_color * 1.65f + Vec3(0.05f, 0.06f, 0.08f)) : sc.floor_color;
                     floor_alb = lerp(sc.floor_color * 0.55f, floor_alb, dist_fade);
 
-                    Vec3 surf_rad(0, 0, 0);
                     if (is_hybrid) {
-                        surf_rad = eval_direct_lights(sc, sl, p, n, -r.dir, floor_alb, 0.0f, 0.65f, 0.0f, 0.0f, {0, 0, 0}, true, rng);
-                        surf_rad += evaluate_scene_env(sc, n) * floor_alb * 0.25f;
+                        pixel_col = eval_direct_lights(sc, sl, p, n, -r.dir, floor_alb, 0.0f, 0.65f, 0.0f, 0.0f, {0, 0, 0}, true, rng);
+                        pixel_col += eval_env_fast(n) * floor_alb * 0.25f;
                     } else {
                         float sh = raster_detail::sample_shadow_pcf(sm, p);
                         Vec3 ldir = -sm.dir;
                         float ndl = std::max(0.0f, dot(n, ldir));
-                        surf_rad = floor_alb * Vec3(1.0f, 0.94f, 0.85f) * (2.6f * ndl * sh / static_cast<float>(PI));
-                        surf_rad += evaluate_scene_env(sc, n) * floor_alb * 0.35f;
+                        pixel_col = floor_alb * Vec3(1.0f, 0.94f, 0.85f) * (2.6f * ndl * sh / static_cast<float>(PI));
+                        pixel_col += eval_env_fast(n) * floor_alb * 0.35f;
                     }
-                    pixel_col = p_glow + vol_inscatter + surf_rad * vol_trans;
+                    gb.z_cam[pidx] = dot(p - sl.cam.origin, sl.cam.fwd);
+                    gb.world_pos[pidx] = p;
                     out_gnorm[pidx] = n;
                     out_gdepth[pidx] = closest_t;
                     out_galb[pidx] = floor_alb;
@@ -1161,10 +1476,8 @@ inline void render_scene_raster_or_hybrid(const Scene& sc, const SceneSlice& sl,
                         sh.world_normal = geom_n;
                         sh.uv = gb.uv[pidx];
                         int hy_bounces = std::clamp(cfg.max_bounces, 2, 4);
-                        Vec3 surf_rad = shade_scene_surface_path(r, sh, sc, sl, hy_bounces, rng, false);
-                        pixel_col = p_glow + vol_inscatter + surf_rad * vol_trans;
+                        pixel_col = shade_scene_surface_path(r, sh, sc, sl, hy_bounces, rng, false);
                     } else {
-                        // Fast EEVEE-style PBR Raster Shading + 6-tap SSAO + PCF Shadow Map + IBL
                         float cz = gb.z_cam[pidx];
                         float occ = 0.0f;
                         int taps = 0;
@@ -1178,7 +1491,6 @@ inline void render_scene_raster_or_hybrid(const Scene& sc, const SceneSlice& sl,
                             taps++;
                         }
                         float ssao = std::clamp(1.0f - (occ / std::max(1, taps)) * 0.55f, 0.38f, 1.0f);
-                        (void)ssao_radius;
 
                         Vec3 surf_rad(0, 0, 0);
                         if (sl.cur_emission[oid] > 0.0f) {
@@ -1241,10 +1553,9 @@ inline void render_scene_raster_or_hybrid(const Scene& sc, const SceneSlice& sl,
                             }
                         }
 
-                        // IBL Diffuse + Glossy Specular Reflection + Transmissive Tint
                         Vec3 refl_dir = reflect(-v, n);
-                        Vec3 ibl_diff = evaluate_scene_env(sc, n) * (1.0f - mat.metallic) * surf.albedo * 0.45f;
-                        Vec3 ibl_spec = evaluate_scene_env(sc, refl_dir) * F_view * (1.0f - rough * 0.7f);
+                        Vec3 ibl_diff = eval_env_fast(n) * (1.0f - mat.metallic) * surf.albedo * 0.45f;
+                        Vec3 ibl_spec = eval_env_fast(refl_dir) * F_view * (1.0f - rough * 0.7f);
                         if (mat.transmission > 0.05f) {
                             float eta = 1.0f / std::max(1.01f, mat.ior);
                             float cos_i = std::clamp(-dot(r.dir, n), 0.0f, 1.0f);
@@ -1252,28 +1563,143 @@ inline void render_scene_raster_or_hybrid(const Scene& sc, const SceneSlice& sl,
                             Vec3 refr_dir = (k_ref > 0.0f)
                                 ? normalize(r.dir * eta + n * (eta * cos_i - std::sqrt(k_ref)))
                                 : refl_dir;
-                            Vec3 env_refr = evaluate_scene_env(sc, refr_dir);
+                            Vec3 env_refr = eval_env_fast(refr_dir);
                             surf_rad = lerp(surf_rad + (ibl_diff + ibl_spec) * ssao, env_refr * surf.albedo + ibl_spec, mat.transmission * 0.8f);
                         } else {
                             surf_rad += (ibl_diff + ibl_spec) * ssao;
+                            if (rough < 0.42f && (mat.metallic > 0.35f || mat.clearcoat > 0.35f)) {
+                                ssr_mask[pidx] = 1;
+                            }
                         }
-                        pixel_col = p_glow + vol_inscatter + surf_rad * vol_trans;
+                        pixel_col = surf_rad;
                     }
                 }
 
-                if (!is_finite(pixel_col)) pixel_col = {0, 0, 0};
-                out_hdr[pidx] = {std::min(pixel_col.x, 16.0f), std::min(pixel_col.y, 16.0f), std::min(pixel_col.z, 16.0f)};
+            if (!is_finite(pixel_col)) pixel_col = {0, 0, 0};
+            out_hdr[pidx] = {std::min(pixel_col.x, 16.0f), std::min(pixel_col.y, 16.0f), std::min(pixel_col.z, 16.0f)};
+        }
+    }
+
+    // Pass 2: Fast Screen-Space Reflections (Raster mode glossy surfaces) + Volumetric Fog + Particles
+    std::vector<Vec3> hdr_pre_ssr;
+    if (!is_hybrid) {
+        bool any_ssr = false;
+        for (uint8_t m : ssr_mask) if (m) { any_ssr = true; break; }
+        if (any_ssr) hdr_pre_ssr = out_hdr;
+    }
+
+    bool has_fog_or_fluid = sc.fog.enabled || (sc.fluid.enabled && !sl.cur_fluid.density.empty());
+    bool has_particles = !sl.particles.empty();
+    if (!hdr_pre_ssr.empty() || has_fog_or_fluid || has_particles) {
+        #pragma omp parallel for schedule(static)
+        for (int py = 0; py < h; ++py) {
+            Rng rng(static_cast<uint64_t>(py * 1301 + 71) * 2654435761ULL, 1ULL);
+            float sv = 1.0f - (py + 0.5f) * inv_h_px;
+            Vec3 row_vec = (sl.cam.lower_left + sl.cam.vertical * sv - sl.cam.origin) + dx_ray * 0.5f;
+            size_t row_off = static_cast<size_t>(py) * w;
+
+            for (int px = 0; px < w; ++px) {
+                size_t pidx = row_off + px;
+                bool do_ssr = (!hdr_pre_ssr.empty() && ssr_mask[pidx]);
+                if (!do_ssr && !has_fog_or_fluid && !has_particles) {
+                    row_vec += dx_ray;
+                    continue;
+                }
+                Vec3 rdir = normalize(row_vec);
+                row_vec += dx_ray;
+                Ray r(sl.cam.origin, rdir);
+                Vec3 col = out_hdr[pidx];
+
+                if (do_ssr) {
+                    Vec3 p = gb.world_pos[pidx];
+                    Vec3 n = out_gnorm[pidx];
+                    Vec3 v = -r.dir;
+                    Vec3 refl_dir = reflect(-v, n);
+                    int oid = gb.obj_idx[pidx];
+                    const Material& mat = sc.objects[oid].mesh.mat;
+                    Vec3 f0 = lerp(Vec3(0.04f, 0.04f, 0.04f), out_galb[pidx], mat.metallic);
+                    Vec3 F = fresnel_schlick(std::max(0.0f, dot(n, v)), f0);
+
+                    float step_len = std::max(0.8f, out_gdepth[pidx] * 0.055f);
+                    float thick = step_len * 1.85f;
+                    for (int s = 1; s <= 8; ++s) {
+                        Vec3 rp = p + refl_dir * (step_len * static_cast<float>(s));
+                        float ru = 0.0f, rv = 0.0f, rdepth = 0.0f;
+                        if (!sl.cam.project_world_to_uv(rp, ru, rv, rdepth)) break;
+                        int rx = static_cast<int>(ru * w);
+                        int ry = static_cast<int>((1.0f - rv) * h);
+                        if (rx < 0 || ry < 0 || rx >= w || ry >= h) break;
+                        size_t ridx = static_cast<size_t>(ry) * w + rx;
+                        float gz = gb.z_cam[ridx];
+                        if (gz < 1e8f && rdepth > gz + 0.05f && (rdepth - gz) < thick) {
+                            float blend_w = std::clamp((1.0f - s / 9.0f) * std::max({F.x, F.y, F.z}) * 0.65f, 0.0f, 0.65f);
+                            col = lerp(col, hdr_pre_ssr[ridx] * F, blend_w);
+                            break;
+                        }
+                    }
+                }
+
+                float closest_t = (gb.obj_idx[pidx] >= 0 || out_gdepth[pidx] < 490.0f) ? out_gdepth[pidx] : 160.0f;
+                if (has_particles) {
+                    col += trace_particles_glow(sl, r, closest_t);
+                }
+                if (has_fog_or_fluid) {
+                    Vec3 vol_in{0, 0, 0};
+                    float vol_tr = 1.0f;
+                    accumulate_volumetric_fog(sc, sl, r, closest_t, rng, vol_in, vol_tr, is_hybrid);
+                    col = vol_in + col * vol_tr;
+                }
+
+                if (!is_finite(col)) col = {0, 0, 0};
+                out_hdr[pidx] = {std::min(col.x, 16.0f), std::min(col.y, 16.0f), std::min(col.z, 16.0f)};
             }
         }
-    });
+    }
 }
 
-// Temporal Reprojection with 3x3 Neighborhood Variance Clamping (beat animation shimmer/grain)
-inline void apply_temporal_reprojection(TemporalHistory& hist, const Camera& cur_cam,
+// Fast 5-tap Post-Process Directional Motion Blur using Per-Pixel Motion Vectors
+inline void apply_post_motion_blur_hdr(std::vector<Vec3>& hdr, const std::vector<Vec2>& mv_px,
+                                       int w, int h, float shutter_scale) {
+    if (shutter_scale <= 1e-3f || mv_px.size() != hdr.size()) return;
+    std::vector<Vec3> out(hdr.size());
+    float max_blur = 28.0f;
+
+    #pragma omp parallel for schedule(static)
+    for (int y = 0; y < h; ++y) {
+        size_t row = static_cast<size_t>(y) * w;
+        for (int x = 0; x < w; ++x) {
+            size_t idx = row + x;
+            Vec2 v = mv_px[idx] * shutter_scale;
+            float sp = std::hypot(v.x, v.y);
+            if (sp < 0.75f) {
+                out[idx] = hdr[idx];
+                continue;
+            }
+            if (sp > max_blur) v = v * (max_blur / sp);
+            Vec3 acc(0, 0, 0);
+            constexpr int TAPS = 5;
+            for (int t = 0; t < TAPS; ++t) {
+                float u = (static_cast<float>(t) / (TAPS - 1)) - 0.5f;
+                int sx = std::clamp(static_cast<int>(std::round(x + v.x * u)), 0, w - 1);
+                int sy = std::clamp(static_cast<int>(std::round(y + v.y * u)), 0, h - 1);
+                acc += hdr[static_cast<size_t>(sy) * w + sx];
+            }
+            out[idx] = acc * (1.0f / TAPS);
+        }
+    }
+    hdr.swap(out);
+}
+
+// Temporal SVGF Reprojection with 3x3 Mean+/-Sigma Variance Clipping & Dynamic Motion Vectors
+inline void apply_temporal_reprojection(TemporalHistory& hist, const Scene& sc, const SceneSlice& sl,
                                         std::vector<Vec3>& hdr, const std::vector<float>& cur_depth,
+                                        const std::vector<Vec3>& cur_norm,
+                                        const std::vector<Vec2>& cur_mv_px,
                                         int w, int h) {
     size_t npix = static_cast<size_t>(w) * h;
     if (hdr.size() < npix || cur_depth.size() < npix) return;
+    bool has_mv = (cur_mv_px.size() == npix);
+    bool has_hnorm = (hist.prev_normal.size() == npix && cur_norm.size() == npix);
 
     if (hist.valid && hist.width == w && hist.height == h && hist.prev_hdr.size() == npix) {
         std::vector<Vec3> blended = hdr;
@@ -1284,46 +1710,57 @@ inline void apply_temporal_reprojection(TemporalHistory& hist, const Camera& cur
                 float d = cur_depth[idx];
                 if (d >= 490.0f) continue;
 
-                float u = (x + 0.5f) / static_cast<float>(w);
-                float v = 1.0f - (y + 0.5f) / static_cast<float>(h);
-                Ray r = cur_cam.get_ray(u, v);
-                Vec3 wp = r.origin + r.dir * d;
+                float pxf = 0.0f, pyf = 0.0f;
+                if (has_mv) {
+                    pxf = (x + 0.5f) - cur_mv_px[idx].x - 0.5f;
+                    pyf = (y + 0.5f) - cur_mv_px[idx].y - 0.5f;
+                } else {
+                    float u = (x + 0.5f) / static_cast<float>(w);
+                    float v = 1.0f - (y + 0.5f) / static_cast<float>(h);
+                    Ray r = sl.cam.get_ray(u, v);
+                    Vec3 wp = r.origin + r.dir * d;
+                    float pu = 0.0f, pv = 0.0f, pd = 0.0f;
+                    if (!hist.prev_cam.project_world_to_uv(wp, pu, pv, pd)) continue;
+                    pxf = pu * w - 0.5f;
+                    pyf = (1.0f - pv) * h - 0.5f;
+                }
 
-                float pu = 0.0f, pv = 0.0f, pdepth = 0.0f;
-                if (!hist.prev_cam.project_world_to_uv(wp, pu, pv, pdepth)) continue;
-                float pxf = pu * w - 0.5f;
-                float pyf = (1.0f - pv) * h - 0.5f;
                 if (pxf < 0.0f || pyf < 0.0f || pxf >= w - 1 || pyf >= h - 1) continue;
-
                 int x0 = static_cast<int>(pxf), y0 = static_cast<int>(pyf);
                 size_t pi = static_cast<size_t>(y0) * w + x0;
                 float hd = hist.prev_depth[pi];
-                if (std::fabs(hd - pdepth) / std::max(1.0f, pdepth) > 0.18f) continue;
+                if (std::fabs(hd - d) / std::max(1.0f, d) > 0.16f) continue;
+                if (has_hnorm && dot(cur_norm[idx], hist.prev_normal[pi]) < 0.85f) continue;
 
                 float wx = pxf - x0, wy = pyf - y0;
-                const Vec3& c00 = hist.prev_hdr[pi];
-                const Vec3& c10 = hist.prev_hdr[pi + 1];
-                const Vec3& c01 = hist.prev_hdr[pi + w];
-                const Vec3& c11 = hist.prev_hdr[pi + w + 1];
-                Vec3 hcol = lerp(lerp(c00, c10, wx), lerp(c01, c11, wx), wy);
+                Vec3 hcol = lerp(
+                    lerp(hist.prev_hdr[pi], hist.prev_hdr[pi + 1], wx),
+                    lerp(hist.prev_hdr[pi + w], hist.prev_hdr[pi + w + 1], wx),
+                    wy
+                );
 
-                // Clamp history color against 3x3 neighborhood [min..max] to kill ghosting
-                Vec3 cmin = hdr[idx], cmax = hdr[idx];
+                // 3x3 Neighborhood Variance Clipping (mu +/- 1.25 * sigma)
+                Vec3 m1(0, 0, 0), m2(0, 0, 0);
                 for (int dy = -1; dy <= 1; ++dy) {
                     int ny = std::clamp(y + dy, 0, h - 1);
                     for (int dx = -1; dx <= 1; ++dx) {
                         int nx = std::clamp(x + dx, 0, w - 1);
                         const Vec3& nc = hdr[static_cast<size_t>(ny) * w + nx];
-                        cmin = vmin(cmin, nc);
-                        cmax = vmax(cmax, nc);
+                        m1 += nc;
+                        m2 += {nc.x * nc.x, nc.y * nc.y, nc.z * nc.z};
                     }
                 }
+                Vec3 mu = m1 * (1.0f / 9.0f);
+                Vec3 var = vmax(Vec3(0, 0, 0), m2 * (1.0f / 9.0f) - Vec3(mu.x * mu.x, mu.y * mu.y, mu.z * mu.z));
+                Vec3 sigma{std::sqrt(var.x), std::sqrt(var.y), std::sqrt(var.z)};
+                Vec3 cmin = mu - sigma * 1.25f;
+                Vec3 cmax = mu + sigma * 1.25f;
                 Vec3 clamped_h{
                     std::clamp(hcol.x, cmin.x, cmax.x),
                     std::clamp(hcol.y, cmin.y, cmax.y),
                     std::clamp(hcol.z, cmin.z, cmax.z)
                 };
-                blended[idx] = lerp(hdr[idx], clamped_h, 0.35f);
+                blended[idx] = lerp(hdr[idx], clamped_h, 0.42f);
             }
         }
         hdr.swap(blended);
@@ -1331,16 +1768,21 @@ inline void apply_temporal_reprojection(TemporalHistory& hist, const Camera& cur
 
     hist.width = w;
     hist.height = h;
-    hist.prev_cam = cur_cam;
+    hist.prev_cam = sl.cam;
+    hist.prev_world_mats = sl.world_mats;
     hist.prev_hdr = hdr;
     hist.prev_depth = cur_depth;
+    hist.prev_normal = cur_norm;
     hist.valid = true;
+    (void)sc;
 }
 
 inline std::vector<uint8_t> render_scene_slices_rgb(const Scene& sc, const std::vector<SceneSlice>& slices,
                                                     const RenderSettings& cfg,
                                                     TemporalHistory* history = nullptr,
-                                                    RenderStats* stats = nullptr) {
+                                                    RenderStats* stats = nullptr,
+                                                    std::vector<Vec2>* out_full_mv_px = nullptr,
+                                                    raster_detail::ShadowCache* shadow_cache = nullptr) {
     int dw = cfg.width, dh = cfg.height;
     int rw = (cfg.upscale_2x && dw >= 32) ? std::max(16, dw / 2) : dw;
     int rh = (cfg.upscale_2x && dh >= 32) ? std::max(16, dh / 2) : dh;
@@ -1349,12 +1791,18 @@ inline std::vector<uint8_t> render_scene_slices_rgb(const Scene& sc, const std::
     std::vector<Vec3> g_norm(npix, Vec3(0, 1, 0));
     std::vector<float> g_depth(npix, 500.0f);
     std::vector<Vec3> g_alb(npix, Vec3(0, 0, 0));
+    bool need_mv = (history != nullptr) || (out_full_mv_px != nullptr) || (cfg.shutter_angle > 1e-3f);
+    std::vector<Vec2> mv_px;
+    if (need_mv) mv_px.assign(npix, {0.0f, 0.0f});
+
+    const SceneSlice& mid_sl = slices[slices.size() / 2];
 
     if (cfg.engine == RenderEngine::Raster || cfg.engine == RenderEngine::Hybrid) {
-        const SceneSlice& mid_sl = slices[slices.size() / 2];
-        render_scene_raster_or_hybrid(sc, mid_sl, cfg, rw, rh, hdr, g_norm, g_depth, g_alb, stats);
+        render_scene_raster_or_hybrid(sc, mid_sl, cfg, rw, rh, hdr, g_norm, g_depth, g_alb,
+                                      need_mv ? &mv_px : nullptr, history, stats, shadow_cache);
     } else {
         size_t nslices = std::max<size_t>(1, slices.size());
+        bool has_prev_mats = history && history->valid && (history->prev_world_mats.size() == sc.objects.size());
         #pragma omp parallel for schedule(dynamic, 4)
         for (int y = 0; y < rh; ++y) {
             Rng rng(static_cast<uint64_t>(y + 1) * 7919ULL + 104729ULL, static_cast<uint64_t>(cfg.samples));
@@ -1378,6 +1826,16 @@ inline std::vector<uint8_t> render_scene_slices_rgb(const Scene& sc, const std::
                 g_norm[idx] = g.normal;
                 g_depth[idx] = g.depth;
                 g_alb[idx] = g.albedo;
+                if (need_mv && history && history->valid && g.depth < 490.0f) {
+                    Vec3 prev_wp = g.world_pos;
+                    if (g.obj_idx >= 0 && has_prev_mats) {
+                        prev_wp = history->prev_world_mats[g.obj_idx].transform_point(g.local_pos);
+                    }
+                    float pu = 0.0f, pv = 0.0f, pd = 0.0f;
+                    if (history->prev_cam.project_world_to_uv(prev_wp, pu, pv, pd)) {
+                        mv_px[idx] = {(x + 0.5f) - pu * rw, (y + 0.5f) - (1.0f - pv) * rh};
+                    }
+                }
             }
         }
     }
@@ -1386,14 +1844,34 @@ inline std::vector<uint8_t> render_scene_slices_rgb(const Scene& sc, const std::
         atrous_denoise_hdr(hdr, g_norm, g_depth, g_alb, rw, rh, 3);
     }
     if (history && cfg.temporal_ema) {
-        apply_temporal_reprojection(*history, slices[slices.size() / 2].cam, hdr, g_depth, rw, rh);
+        apply_temporal_reprojection(*history, sc, mid_sl, hdr, g_depth, g_norm, mv_px, rw, rh);
     }
+    if (cfg.shutter_angle > 1e-3f && cfg.engine != RenderEngine::PathTrace && !mv_px.empty()) {
+        apply_post_motion_blur_hdr(hdr, mv_px, rw, rh, std::clamp(cfg.shutter_angle, 0.0f, 1.0f));
+    }
+
+    if (out_full_mv_px) {
+        if (rw == dw && rh == dh) {
+            *out_full_mv_px = std::move(mv_px);
+        } else {
+            out_full_mv_px->resize(static_cast<size_t>(dw) * dh);
+            float sx_mul = static_cast<float>(dw) / static_cast<float>(rw);
+            float sy_mul = static_cast<float>(dh) / static_cast<float>(rh);
+            #pragma omp parallel for schedule(static)
+            for (int y = 0; y < dh; ++y) {
+                int sy = std::min(rh - 1, (y * rh) / dh);
+                for (int x = 0; x < dw; ++x) {
+                    int sx = std::min(rw - 1, (x * rw) / dw);
+                    Vec2 mv = mv_px[static_cast<size_t>(sy) * rw + sx];
+                    (*out_full_mv_px)[static_cast<size_t>(y) * dw + x] = {mv.x * sx_mul, mv.y * sy_mul};
+                }
+            }
+        }
+    }
+
     std::vector<Vec3>().swap(g_norm);
     std::vector<float>().swap(g_depth);
     std::vector<Vec3>().swap(g_alb);
-    if (rw != dw || rh != dh) {
-        hdr = upscale_hdr_2x(hdr, rw, rh, dw, dh);
-    }
 
     CompositorSettings cs;
     cs.exposure = cfg.exposure;
@@ -1401,20 +1879,30 @@ inline std::vector<uint8_t> render_scene_slices_rgb(const Scene& sc, const std::
     cs.vignette_strength = cfg.vignette_strength;
     cs.fxaa = cfg.fxaa;
     cs.cinema_bars = cfg.cinema_bars;
+    cs.chromatic_aberration = cfg.chromatic_aberration;
+    cs.temperature = cfg.temperature;
+    cs.saturation = cfg.saturation;
+    cs.contrast = cfg.contrast;
+    if (rw != dw || rh != dh) {
+        return apply_aces_and_compositor_upscaled(hdr, rw, rh, dw, dh, cs);
+    }
     return apply_aces_and_compositor(hdr, dw, dh, cs);
 }
 
 inline std::vector<uint8_t> render_scene_rgb(const Scene& sc, const Camera& cam, const RenderSettings& cfg,
-                                             TemporalHistory* history = nullptr, RenderStats* stats = nullptr) {
+                                             TemporalHistory* history = nullptr, RenderStats* stats = nullptr,
+                                             raster_detail::ShadowCache* shadow_cache = nullptr) {
     std::vector<SceneSlice> slices;
     slices.push_back(capture_scene_slice(sc, cam));
-    return render_scene_slices_rgb(sc, slices, cfg, history, stats);
+    return render_scene_slices_rgb(sc, slices, cfg, history, stats, nullptr, shadow_cache);
 }
 
 inline std::vector<uint8_t> render_scene_cinema_rgb(Scene& sc, float center_time, const RenderSettings& cfg,
                                                     float override_aperture = -1.0f, float override_focus = -1.0f,
                                                     float override_shutter_span = -1.0f,
-                                                    TemporalHistory* history = nullptr, RenderStats* stats = nullptr) {
+                                                    TemporalHistory* history = nullptr, RenderStats* stats = nullptr,
+                                                    std::vector<Vec2>* out_full_mv_px = nullptr,
+                                                    raster_detail::ShadowCache* shadow_cache = nullptr) {
     float aspect = static_cast<float>(cfg.width) / static_cast<float>(cfg.height);
     float s_open = sc.camera.shutter_open;
     float s_close = sc.camera.shutter_close;
@@ -1422,9 +1910,14 @@ inline std::vector<uint8_t> render_scene_cinema_rgb(Scene& sc, float center_time
         s_open = -0.5f * override_shutter_span;
         s_close = 0.5f * override_shutter_span;
     }
+    RenderSettings local_cfg = cfg;
+    if (override_shutter_span > 1e-4f && local_cfg.shutter_angle <= 1e-3f) {
+        local_cfg.shutter_angle = 0.5f;
+    }
+
     float span = std::fabs(s_close - s_open);
-    bool has_mb = (span > 1e-4f) && (cfg.samples >= 3) && (cfg.engine == RenderEngine::PathTrace);
-    int num_slices = has_mb ? std::min(5, std::max(3, cfg.samples / 2)) : 1;
+    bool has_mb = (span > 1e-4f) && (local_cfg.samples >= 3) && (local_cfg.engine == RenderEngine::PathTrace);
+    int num_slices = has_mb ? std::min(5, std::max(3, local_cfg.samples / 2)) : 1;
 
     std::vector<SceneSlice> slices;
     slices.reserve(num_slices);
@@ -1442,7 +1935,57 @@ inline std::vector<uint8_t> render_scene_cinema_rgb(Scene& sc, float center_time
         }
         sc.evaluate_at_time(center_time);
     }
-    return render_scene_slices_rgb(sc, slices, cfg, history, stats);
+    return render_scene_slices_rgb(sc, slices, local_cfg, history, stats, out_full_mv_px, shadow_cache);
+}
+
+inline std::vector<uint8_t> synthesize_interpolated_frame(const std::vector<uint8_t>& rgb_a,
+                                                        const std::vector<uint8_t>& rgb_b,
+                                                        const std::vector<Vec2>& mv_a_to_b,
+                                                        int w, int h, float alpha) {
+    std::vector<uint8_t> out(static_cast<size_t>(w) * h * 3);
+    auto sample_rgb = [&](const std::vector<uint8_t>& buf, float fx, float fy, float& r, float& g, float& b) {
+        fx = std::clamp(fx, 0.0f, static_cast<float>(w - 1));
+        fy = std::clamp(fy, 0.0f, static_cast<float>(h - 1));
+        int x0 = static_cast<int>(fx), y0 = static_cast<int>(fy);
+        int x1 = std::min(w - 1, x0 + 1), y1 = std::min(h - 1, y0 + 1);
+        float wx = fx - x0, wy = fy - y0;
+        size_t i00 = (static_cast<size_t>(y0) * w + x0) * 3;
+        size_t i10 = (static_cast<size_t>(y0) * w + x1) * 3;
+        size_t i01 = (static_cast<size_t>(y1) * w + x0) * 3;
+        size_t i11 = (static_cast<size_t>(y1) * w + x1) * 3;
+        float w00 = (1.0f - wx) * (1.0f - wy);
+        float w10 = wx * (1.0f - wy);
+        float w01 = (1.0f - wx) * wy;
+        float w11 = wx * wy;
+        r = buf[i00] * w00 + buf[i10] * w10 + buf[i01] * w01 + buf[i11] * w11;
+        g = buf[i00 + 1] * w00 + buf[i10 + 1] * w10 + buf[i01 + 1] * w01 + buf[i11 + 1] * w11;
+        b = buf[i00 + 2] * w00 + buf[i10 + 2] * w10 + buf[i01 + 2] * w01 + buf[i11 + 2] * w11;
+    };
+
+    #pragma omp parallel for schedule(static)
+    for (int y = 0; y < h; ++y) {
+        size_t row = static_cast<size_t>(y) * w;
+        for (int x = 0; x < w; ++x) {
+            size_t pi = row + x;
+            Vec2 m = mv_a_to_b[pi];
+            // 1-step midpoint flow refinement to reduce foreground haloing
+            int mx = std::clamp(static_cast<int>(x + m.x * (1.0f - alpha)), 0, w - 1);
+            int my = std::clamp(static_cast<int>(y + m.y * (1.0f - alpha)), 0, h - 1);
+            m = mv_a_to_b[static_cast<size_t>(my) * w + mx];
+            m.x = std::clamp(m.x, -42.0f, 42.0f);
+            m.y = std::clamp(m.y, -42.0f, 42.0f);
+
+            float ar, ag, ab, br, bg, bb;
+            sample_rgb(rgb_a, x - m.x * alpha, y - m.y * alpha, ar, ag, ab);
+            sample_rgb(rgb_b, x + m.x * (1.0f - alpha), y + m.y * (1.0f - alpha), br, bg, bb);
+
+            size_t oi = pi * 3;
+            out[oi + 0] = static_cast<uint8_t>(std::clamp(ar * (1.0f - alpha) + br * alpha, 0.0f, 255.0f));
+            out[oi + 1] = static_cast<uint8_t>(std::clamp(ag * (1.0f - alpha) + bg * alpha, 0.0f, 255.0f));
+            out[oi + 2] = static_cast<uint8_t>(std::clamp(ab * (1.0f - alpha) + bb * alpha, 0.0f, 255.0f));
+        }
+    }
+    return out;
 }
 
 inline bool render_scene_preview_grid(const Scene& sc, const std::string& out_path,
@@ -1482,7 +2025,7 @@ inline bool render_scene_preview_grid(const Scene& sc, const std::string& out_pa
     return write_png(out_path, full_w, full_h, 3, canvas.data());
 }
 
-// Render real keyframe/physics/fluid/LBS animated scene to H.264 MP4 (-crf 17, optional AAC audio mux via execvp)
+// Render real keyframe/physics/fluid/LBS animated scene to H.264 MP4 (pipelined writer + motion-vector frame-gen)
 inline bool render_scene_video_mp4(Scene& sc, const std::string& out_path,
                                    int width = 640, int height = 360, int frames = 48,
                                    int fps = 24, int samples = 4, int bounces = 4,
@@ -1490,6 +2033,11 @@ inline bool render_scene_video_mp4(Scene& sc, const std::string& out_path,
                                    float override_aperture = -1.0f, float override_focus = -1.0f,
                                    float override_shutter_span = -1.0f,
                                    const RenderSettings* opt_cfg = nullptr) {
+    // Enforce even dimensions required by yuv420p H.264 and guard against SIGPIPE crashes
+    width = std::max(2, width & ~1);
+    height = std::max(2, height & ~1);
+    std::signal(SIGPIPE, SIG_IGN);
+
     int pipe_fd[2];
     if (pipe(pipe_fd) != 0) return false;
     pid_t pid = fork();
@@ -1529,6 +2077,8 @@ inline bool render_scene_video_mp4(Scene& sc, const std::string& out_path,
         argv_vec.push_back(const_cast<char*>("-crf"));
         argv_vec.push_back(const_cast<char*>("17"));
         if (!audio_path.empty()) {
+            argv_vec.push_back(const_cast<char*>("-af"));
+            argv_vec.push_back(const_cast<char*>("apad"));
             argv_vec.push_back(const_cast<char*>("-c:a"));
             argv_vec.push_back(const_cast<char*>("aac"));
             argv_vec.push_back(const_cast<char*>("-b:a"));
@@ -1550,21 +2100,113 @@ inline bool render_scene_video_mp4(Scene& sc, const std::string& out_path,
     cfg.height = height;
     cfg.samples = samples;
     cfg.max_bounces = bounces;
-    TemporalHistory hist;
+    int fg_step = std::clamp(cfg.frame_gen, 1, 3);
+    if (frames < 3) fg_step = 1;
+
+    // Async pipelined background FFmpeg writer thread (keeps CPU 100% busy rendering next keyframe)
+    std::mutex q_mtx;
+    std::condition_variable q_cv;
+    std::deque<std::vector<uint8_t>> q_frames;
+    bool q_done = false;
     bool write_ok = true;
 
-    for (int f = 0; f < frames; ++f) {
-        float t = (frames <= 1) ? 0.0f : (sc.duration_sec * static_cast<float>(f) / static_cast<float>(frames - 1));
-        auto rgb = render_scene_cinema_rgb(sc, t, cfg, override_aperture, override_focus, override_shutter_span, &hist);
-        size_t total = rgb.size();
-        size_t sent = 0;
-        while (sent < total) {
-            ssize_t n = write(pipe_fd[1], rgb.data() + sent, total - sent);
-            if (n <= 0) { write_ok = false; break; }
-            sent += static_cast<size_t>(n);
+    std::thread writer([&]() {
+        while (true) {
+            std::vector<uint8_t> frame;
+            {
+                std::unique_lock<std::mutex> lk(q_mtx);
+                q_cv.wait(lk, [&]() { return !q_frames.empty() || q_done; });
+                if (q_frames.empty() && q_done) break;
+                frame = std::move(q_frames.front());
+                q_frames.pop_front();
+            }
+            q_cv.notify_all();
+            size_t total = frame.size();
+            size_t sent = 0;
+            while (sent < total) {
+                ssize_t n = write(pipe_fd[1], frame.data() + sent, total - sent);
+                if (n <= 0) {
+                    std::lock_guard<std::mutex> lk(q_mtx);
+                    write_ok = false;
+                    break;
+                }
+                sent += static_cast<size_t>(n);
+            }
         }
-        if (!write_ok) break;
+    });
+
+    auto enqueue_frame = [&](std::vector<uint8_t>&& img) -> bool {
+        std::unique_lock<std::mutex> lk(q_mtx);
+        q_cv.wait(lk, [&]() { return q_frames.size() < 4 || !write_ok; });
+        if (!write_ok) return false;
+        q_frames.push_back(std::move(img));
+        q_cv.notify_all();
+        return true;
+    };
+
+    TemporalHistory hist;
+    raster_detail::ShadowCache sm_cache;
+    auto t_start = std::chrono::steady_clock::now();
+
+    if (fg_step <= 1) {
+        for (int f = 0; f < frames; ++f) {
+            float t = (frames <= 1) ? 0.0f : (sc.duration_sec * static_cast<float>(f) / static_cast<float>(frames - 1));
+            auto rgb = render_scene_cinema_rgb(sc, t, cfg, override_aperture, override_focus,
+                                               override_shutter_span, &hist, nullptr, nullptr, &sm_cache);
+            if (!enqueue_frame(std::move(rgb))) break;
+
+            double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+            double avg_ms = (elapsed * 1000.0) / static_cast<double>(f + 1);
+            double eta = (avg_ms * (frames - 1 - f)) / 1000.0;
+            std::fprintf(stderr, "\rAXM [frame %d/%d] %d%% | %.0f ms/f | ETA %.1fs   ",
+                         f + 1, frames, ((f + 1) * 100) / std::max(1, frames), avg_ms, eta);
+            std::fflush(stderr);
+        }
+    } else {
+        std::vector<int> key_indices;
+        for (int f = 0; f < frames; f += fg_step) key_indices.push_back(f);
+        if (key_indices.back() != frames - 1) key_indices.push_back(frames - 1);
+
+        std::vector<uint8_t> prev_rgb;
+        int prev_f = 0;
+        for (size_t ki = 0; ki < key_indices.size(); ++ki) {
+            int f = key_indices[ki];
+            float t = (frames <= 1) ? 0.0f : (sc.duration_sec * static_cast<float>(f) / static_cast<float>(frames - 1));
+            std::vector<Vec2> mv_px;
+            auto cur_rgb = render_scene_cinema_rgb(sc, t, cfg, override_aperture, override_focus,
+                                                   override_shutter_span, &hist, nullptr, &mv_px, &sm_cache);
+            if (ki == 0) {
+                std::vector<uint8_t> copy_rgb = cur_rgb;
+                if (!enqueue_frame(std::move(copy_rgb))) break;
+            } else {
+                int gap = f - prev_f;
+                for (int m = 1; m < gap; ++m) {
+                    float alpha = static_cast<float>(m) / static_cast<float>(gap);
+                    auto interp = synthesize_interpolated_frame(prev_rgb, cur_rgb, mv_px, width, height, alpha);
+                    if (!enqueue_frame(std::move(interp))) break;
+                }
+                std::vector<uint8_t> copy_rgb = cur_rgb;
+                if (!enqueue_frame(std::move(copy_rgb))) break;
+            }
+            prev_rgb = std::move(cur_rgb);
+            prev_f = f;
+
+            double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+            double avg_kf_ms = (elapsed * 1000.0) / static_cast<double>(ki + 1);
+            double eta = (avg_kf_ms * (key_indices.size() - 1 - ki)) / 1000.0;
+            std::fprintf(stderr, "\rAXM [frame %d/%d] %d%% | %.0f ms/kf (x%d fg) | ETA %.1fs   ",
+                         f + 1, frames, ((f + 1) * 100) / std::max(1, frames), avg_kf_ms, fg_step, eta);
+            std::fflush(stderr);
+        }
     }
+    std::fprintf(stderr, "\n");
+
+    {
+        std::lock_guard<std::mutex> lk(q_mtx);
+        q_done = true;
+    }
+    q_cv.notify_all();
+    writer.join();
 
     close(pipe_fd[1]);
     int status = 0;

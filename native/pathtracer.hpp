@@ -4,6 +4,7 @@
 #include "bvh.hpp"
 #include "png_writer.hpp"
 #include "compositor.hpp"
+#include "textures.hpp"
 #include <vector>
 #include <string>
 #include <cmath>
@@ -132,6 +133,16 @@ struct RenderSettings {
     bool fxaa = true;
     bool cinema_bars = false;
     bool temporal_ema = true;
+    SkyMode sky_mode = SkyMode::Studio;
+    Vec3 sun_dir{0.55f, 0.45f, 0.42f};
+    float turbidity = 2.5f;
+    float chromatic_aberration = 0.0f;
+    float temperature = 0.0f;
+    float saturation = 1.04f;
+    float contrast = 1.0f;
+    float shutter_angle = 0.0f;
+    int frame_gen = 1;
+    bool auto_frame = false;
 };
 
 // ACES Filmic Tone Mapping (Krzysztof Narkowicz fit)
@@ -149,26 +160,34 @@ inline float linear_to_srgb(float c) {
     return c <= 0.0031308f ? 12.92f * c : 1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f;
 }
 
-// 3-Point Softbox Studio HDRI Environment
+// 3-Point Softbox Studio HDRI Environment (zero transcendental pow/sqrt in hot loop)
 inline Vec3 sample_studio_hdri(const Vec3& d) {
-    // Base dark-slate to cool-studio gradient
     float t = std::clamp(d.y * 0.5f + 0.5f, 0.0f, 1.0f);
     Vec3 base = lerp(Vec3(0.06f, 0.065f, 0.08f), Vec3(0.18f, 0.21f, 0.28f), t);
 
-    // Warm Key Softbox (upper front-right)
-    Vec3 key_dir = normalize(Vec3(0.65f, 0.62f, 0.44f));
+    static const Vec3 key_dir = normalize(Vec3(0.65f, 0.62f, 0.44f));
+    static const Vec3 fill_dir = normalize(Vec3(-0.78f, 0.35f, 0.52f));
+    static const Vec3 rim_dir = normalize(Vec3(-0.15f, 0.48f, -0.86f));
+
     float key_d = std::max(0.0f, dot(d, key_dir));
-    Vec3 key = Vec3(1.0f, 0.94f, 0.85f) * (std::pow(key_d, 18.0f) * 6.5f + std::pow(key_d, 3.0f) * 0.45f);
+    float k2 = key_d * key_d;
+    float k3 = k2 * key_d;
+    float k6 = k3 * k3;
+    float k18 = k6 * k6 * k6;
+    Vec3 key = Vec3(1.0f, 0.94f, 0.85f) * (k18 * 6.5f + k3 * 0.45f);
 
-    // Cool Fill Softbox (left)
-    Vec3 fill_dir = normalize(Vec3(-0.78f, 0.35f, 0.52f));
     float fill_d = std::max(0.0f, dot(d, fill_dir));
-    Vec3 fill = Vec3(0.65f, 0.80f, 1.0f) * (std::pow(fill_d, 12.0f) * 2.8f + std::pow(fill_d, 2.0f) * 0.25f);
+    float f2 = fill_d * fill_d;
+    float f6 = f2 * f2 * f2;
+    float f12 = f6 * f6;
+    Vec3 fill = Vec3(0.65f, 0.80f, 1.0f) * (f12 * 2.8f + f2 * 0.25f);
 
-    // Crisp Orange/Amber Rim Light (behind)
-    Vec3 rim_dir = normalize(Vec3(-0.15f, 0.48f, -0.86f));
     float rim_d = std::max(0.0f, dot(d, rim_dir));
-    Vec3 rim = Vec3(1.0f, 0.68f, 0.36f) * (std::pow(rim_d, 24.0f) * 5.0f);
+    float r2 = rim_d * rim_d;
+    float r6 = r2 * r2 * r2;
+    float r12 = r6 * r6;
+    float r24 = r12 * r12;
+    Vec3 rim = Vec3(1.0f, 0.68f, 0.36f) * (r24 * 5.0f);
 
     return base + key + fill + rim;
 }
@@ -185,7 +204,9 @@ inline float smith_g1(float ndv, float k) {
 }
 
 inline Vec3 fresnel_schlick(float cos_t, const Vec3& f0) {
-    float f = std::pow(std::clamp(1.0f - cos_t, 0.0f, 1.0f), 5.0f);
+    float u = std::clamp(1.0f - cos_t, 0.0f, 1.0f);
+    float u2 = u * u;
+    float f = u2 * u2 * u;
     return f0 + (Vec3(1.0f, 1.0f, 1.0f) - f0) * f;
 }
 
@@ -208,6 +229,38 @@ inline Vec3 sample_ggx_half(const Vec3& n, float alpha, Rng& rng) {
     Vec3 b1, b2;
     build_onb(n, b1, b2);
     return normalize(b1 * (sin_theta * std::cos(phi)) + b2 * (sin_theta * std::sin(phi)) + n * cos_theta);
+}
+
+// Eric Heitz GGX Visible Normal Distribution Function (VNDF) Importance Sampling
+inline Vec3 sample_ggx_vndf(const Vec3& n, const Vec3& v, float alpha, Rng& rng) {
+    Vec3 b1, b2;
+    build_onb(n, b1, b2);
+    Vec3 v_loc(dot(v, b1), dot(v, b2), std::max(1e-4f, dot(v, n)));
+    Vec3 vh = normalize(Vec3(alpha * v_loc.x, alpha * v_loc.y, v_loc.z));
+    float lensq = vh.x * vh.x + vh.y * vh.y;
+    Vec3 t1 = lensq > 1e-8f ? Vec3(-vh.y, vh.x, 0.0f) / std::sqrt(lensq) : Vec3(1.0f, 0.0f, 0.0f);
+    Vec3 t2 = cross(vh, t1);
+    float r = std::sqrt(rng.next_f32());
+    float phi = static_cast<float>(2.0 * PI) * rng.next_f32();
+    float p1 = r * std::cos(phi);
+    float p2 = r * std::sin(phi);
+    float s = 0.5f * (1.0f + vh.z);
+    p2 = (1.0f - s) * std::sqrt(std::max(0.0f, 1.0f - p1 * p1)) + s * p2;
+    Vec3 nh = t1 * p1 + t2 * p2 + vh * std::sqrt(std::max(0.0f, 1.0f - p1 * p1 - p2 * p2));
+    Vec3 h_loc = normalize(Vec3(alpha * nh.x, alpha * nh.y, std::max(0.0f, nh.z)));
+    return normalize(b1 * h_loc.x + b2 * h_loc.y + n * h_loc.z);
+}
+
+inline float ggx_vndf_pdf(float ndv, float ndh, float alpha) {
+    float a2 = alpha * alpha;
+    float lambda = 0.5f * (-1.0f + std::sqrt(1.0f + a2 * (1.0f - ndv * ndv) / std::max(1e-5f, ndv * ndv)));
+    float g1 = 1.0f / (1.0f + lambda);
+    return ggx_d(ndh, alpha) * g1 / std::max(1e-4f, 4.0f * ndv);
+}
+
+inline float mis_power2(float pdf_a, float pdf_b) {
+    float a2 = pdf_a * pdf_a;
+    return a2 / std::max(1e-8f, a2 + pdf_b * pdf_b);
 }
 
 // Trace a single Monte Carlo PBR path against BVH + infinite studio cyclorama floor
@@ -305,12 +358,12 @@ inline Vec3 trace_path(Ray r, const BVH& bvh, const Material& mat, float floor_y
             Vec3 f0 = lerp(Vec3(0.04f, 0.04f, 0.04f), mat.albedo, mat.metallic);
             Vec3 F_view = fresnel_schlick(std::max(0.0f, dot(n, v)), f0);
 
-            // Direct key light (GGX + Lambertian) with soft shadow ray
-            Vec3 ldir = normalize(key_light_dir + Vec3(rng.next_f32() - 0.5f, rng.next_f32() - 0.5f, rng.next_f32() - 0.5f) * 0.15f);
+            // Direct key light (GGX + Lambertian) with soft shadow ray + MIS
+            Vec3 ldir = normalize(key_light_dir + Vec3(rng.next_f32() - 0.5f, rng.next_f32() - 0.5f, rng.next_f32() - 0.5f) * 0.14f);
             float ndl = std::max(0.0f, dot(n, ldir));
+            float ndv = std::max(1e-4f, dot(n, v));
             if (ndl > 0.0f && !bvh.trace_shadow(Ray(p + n * 2e-3f, ldir), 1e20f)) {
                 Vec3 h = normalize(v + ldir);
-                float ndv = std::max(1e-4f, dot(n, v));
                 float ndh = std::max(0.0f, dot(n, h));
                 float hdv = std::max(0.0f, dot(h, v));
                 float D = ggx_d(ndh, alpha);
@@ -319,17 +372,23 @@ inline Vec3 trace_path(Ray r, const BVH& bvh, const Material& mat, float floor_y
                 Vec3 F = fresnel_schlick(hdv, f0);
                 Vec3 spec = F * (D * G / std::max(1e-4f, 4.0f * ndv * ndl));
                 Vec3 diff = (Vec3(1, 1, 1) - F) * (1.0f - mat.metallic) * (mat.albedo / static_cast<float>(PI));
-                radiance += throughput * (diff + spec) * key_light_col * ndl;
+                float spec_pdf = ggx_vndf_pdf(ndv, ndh, alpha);
+                float diff_pdf = ndl / static_cast<float>(PI);
+                float mis_w = mis_power2(3.5f, 0.5f * spec_pdf + 0.5f * diff_pdf);
+                radiance += throughput * (diff + spec) * key_light_col * (ndl * mis_w);
             }
 
-            // Indirect bounce selection (GGX specular vs cosine diffuse)
+            // Indirect bounce selection via Heitz GGX VNDF vs Cosine Hemisphere
             float spec_prob = std::clamp(0.5f * mat.metallic + 0.35f * (1.0f - rough) + 0.15f * F_view.x, 0.1f, 0.92f);
             if (rng.next_f32() < spec_prob) {
-                Vec3 h = sample_ggx_half(n, alpha, rng);
+                Vec3 h = sample_ggx_vndf(n, v, alpha, rng);
                 Vec3 next_dir = reflect(-v, h);
-                if (dot(next_dir, n) <= 0.0f) break;
+                float ndl_b = dot(next_dir, n);
+                if (ndl_b <= 0.0f) break;
+                float k = ((rough + 1.0f) * (rough + 1.0f)) * 0.125f;
+                float g2_ratio = smith_g1(ndl_b, k);
                 Vec3 F = fresnel_schlick(std::max(0.0f, dot(h, v)), f0);
-                throughput *= F / spec_prob;
+                throughput *= F * (g2_ratio / spec_prob);
                 r = Ray(p + n * 2e-3f, next_dir);
             } else {
                 Vec3 diff_w = (Vec3(1, 1, 1) - F_view) * (1.0f - mat.metallic) * mat.albedo;
@@ -477,6 +536,10 @@ inline std::vector<uint8_t> render_view_rgb(const BVH& bvh, const Material& mat,
     cs.vignette_strength = cfg.vignette_strength;
     cs.fxaa = cfg.fxaa;
     cs.cinema_bars = cfg.cinema_bars;
+    cs.chromatic_aberration = cfg.chromatic_aberration;
+    cs.temperature = cfg.temperature;
+    cs.saturation = cfg.saturation;
+    cs.contrast = cfg.contrast;
     return apply_aces_and_compositor(hdr, dw, dh, cs);
 }
 

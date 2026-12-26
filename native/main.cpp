@@ -3,6 +3,7 @@
 #include "pathtracer.hpp"
 #include "scene_renderer.hpp"
 #include "axm_script.hpp"
+#include "sfx.hpp"
 
 #include <iostream>
 #include <iomanip>
@@ -65,9 +66,23 @@ static RenderEngine parse_engine(const std::string& s) {
     throw std::runtime_error("Invalid --engine '" + s + "'. Use raster, hybrid, or pathtrace");
 }
 
+static Vec3 parse_vec3_csv(const std::string& s, const char* flag) {
+    std::stringstream ss(s);
+    std::string tok;
+    float vals[3] = {0.0f, 0.0f, 0.0f};
+    int idx = 0;
+    while (std::getline(ss, tok, ',') && idx < 3) {
+        vals[idx++] = std::stof(tok);
+    }
+    if (idx != 3) {
+        throw std::runtime_error(std::string("Invalid vector for ") + flag + " (expected X,Y,Z)");
+    }
+    return {vals[0], vals[1], vals[2]};
+}
+
 static void print_usage() {
     std::cerr
-        << "AXM-BLENDER v6.0 Native Engine CLI (Hyper-Speed Hybrid/Raster/PathTrace + AXM Scripting + 10k Instancing)\n"
+        << "AXM-BLENDER v7.0 Hyper-Cinema Engine CLI (Tiled V-Buffer Raster / VNDF Hybrid+PT / TrueType / Auto-SFX)\n"
         << "Usage:\n"
         << "  axm-blender-cli --scene <file.axmscene|json> [options]\n"
         << "  axm-blender-cli --axm-script <file.axm> [options]\n"
@@ -77,27 +92,36 @@ static void print_usage() {
         << "\nOptions:\n"
         << "  --engine <hybrid|raster|pathtrace>  Select renderer backend (default: pathtrace; hybrid on --preset movie)\n"
         << "  --upscale                  Render internal 50% HDR + A-Trous + 2x CAS edge-aware upscaler\n"
+        << "  --frame-gen <1|2|3>        Motion-vector optical-flow frame interpolation step (default 2 on --preset movie)\n"
+        << "  --auto-frame               Auto-frame camera around hero geometry (respects 2.39:1 cinema bars)\n"
+        << "  --auto-sfx                 Synthesize deterministic 44.1kHz WAV impact/shatter SFX & mux into MP4\n"
+        << "  --sky <studio|sun|night>   Select environment (Studio softbox, Nishita physical sky, or Night stars)\n"
+        << "  --sun-dir X,Y,Z            Set physical sky sun direction vector\n"
         << "  --cinema-bars              Apply 2.39:1 widescreen cinematic letterbox framing\n"
-        << "  --bloom <f>                Bloom/Glare strength (default 0.25)\n"
+        << "  --bloom <f>                Dual-Kawase Bloom/Glare strength (default 0.25)\n"
+        << "  --chromatic <f>            Radial chromatic aberration strength (default 0)\n"
+        << "  --temp <f>                 Color temperature shift (-1..1, warm/cool)\n"
+        << "  --saturation <f>           Post-grade saturation (default 1.04)\n"
+        << "  --contrast <f>             Post-grade contrast (default 1.0)\n"
         << "  --no-fxaa                  Disable post-process FXAA anti-aliasing\n"
         << "  --ground                   Shift single mesh so min.y == 0\n"
         << "  --topology                 Compute half-edge/edge-hash manifold & watertight report\n"
-        << "  --simulate-physics         Run rigid-body, Voronoi shatter, PBD cloth, particles & voxel fluid sim\n"
+        << "  --simulate-physics         Run rigid-body (swept >=10 substeps), shatter, PBD cloth, particles & fluid\n"
         << "  --events-json <path>       Export physics impact timestamps JSON\n"
         << "  --check-collisions         Check AABB + triangle overlaps across animated scene frames\n"
         << "  --time <sec>               Evaluate scene animation / physics / skeleton at timestamp <sec>\n"
-        << "  --export-glb <path>        Export binary glTF 2.0 (.glb)\n"
+        << "  --export-glb <path>        Export binary glTF 2.0 (.glb) with POSITION, NORMAL, TEXCOORD_0\n"
         << "  --export-stl <path>        Export binary STL (.stl)\n"
         << "  --export-obj <path>        Export Wavefront OBJ + MTL (.obj)\n"
         << "  --export-kineta <path>     Export KINETA v1.0 scene JSON (.kineta.json)\n"
         << "  --preview-grid <path>      Render 2x2 4-angle studio PNG (Front/Side/Top/Isometric)\n"
-        << "  --render <path>            Render cinema HDR PNG (ACES Filmic + Bloom + FXAA)\n"
+        << "  --render <path>            Render cinema HDR PNG (ACES Filmic + Dual-Kawase Bloom + FXAA)\n"
         << "  --thumbnail <path>         Render 2D+3D hybrid thumbnail PNG\n"
-        << "  --render-video <path>      Render animated H.264 yuv420p MP4 via ffmpeg\n"
+        << "  --render-video <path>      Render animated H.264 yuv420p MP4 via pipelined ffmpeg\n"
         << "  --audio <path>             Mux WAV/MP3 audio track into rendered MP4 (-c:a aac)\n"
         << "  --aperture <f>             Thin-lens Depth of Field aperture diameter\n"
         << "  --focus-dist <d>           Focal plane distance from camera\n"
-        << "  --shutter <sec>            Motion-blur shutter duration in seconds\n"
+        << "  --shutter <sec>            Motion-blur shutter duration / strength\n"
         << "  --preset <youtube|shorts|square|hd|movie>\n"
         << "  --title <text> --subtitle <text> --badge <text>\n"
         << "  --width W --height H --samples S --bounces B --frames N --fps F --wireframe --no-denoise\n";
@@ -133,9 +157,10 @@ static bool write_physics_events_json(const Scene& sc, const std::string& path) 
     return w == data.size();
 }
 
-static int run_benchmark() {
+static int run_benchmark(const char* argv0) {
     double t_start = now_ms();
     ComputeBackend gpu;
+    long bin_bytes = (argv0 && argv0[0] != '\0') ? file_size(argv0) : 0;
 
     // 1. Primitive Generation (1,000 UV spheres 16x16)
     double t0 = now_ms();
@@ -152,7 +177,7 @@ static int run_benchmark() {
     Mesh cad = eval_pipe_dsl(dsl);
     double ms_cad = now_ms() - t0;
 
-    // 3. CAD ops + v5.0 3D Text + SDF Smooth Union + v4.0 Watertight Fracture(6)
+    // 3. CAD ops + v7.0 TrueType 3D Text + SDF Smooth Union + Watertight Fracture(6)
     t0 = now_ms();
     Mesh ext_m = eval_pipe_dsl("extrude([[0,0],[12,0],[12,4],[4,4],[4,12],[0,12]], 6)");
     Mesh rev_m = eval_pipe_dsl("revolve([[0,0],[6,0],[5,4],[2.5,8],[4,12],[0,12]], 32, 360)");
@@ -163,6 +188,8 @@ static int run_benchmark() {
     t0 = now_ms();
     Mesh txt_m = make_text_3d("AXM", 2.5f, 0.25f);
     double ms_text3d = now_ms() - t0;
+    TopologyReport txt_topo = check_topology(txt_m);
+    bool text_wt = txt_topo.is_watertight && !txt_m.tris.empty();
 
     t0 = now_ms();
     Mesh sdf_m = sdf_smooth_union(make_box(12, 12, 12), make_sphere(7, 16, 12), 2.0f, 28);
@@ -252,7 +279,7 @@ static int run_benchmark() {
     auto img = render_view_rgb(bvh, cad.mat, cam, rs);
     double ms_pathtrace = now_ms() - t0;
 
-    // 8. v6.0 Hybrid 1080p (--upscale) Frame Render Benchmark
+    // 8. v7.0 Raster 1080p (--upscale) & Hybrid 1080p (--upscale) Frame Render Benchmarks
     Scene hscene;
     {
         SceneObject ho;
@@ -270,12 +297,20 @@ static int run_benchmark() {
     hscene.finalize_hierarchy_and_blas();
     Camera hcam;
     hcam.look_at(ctr + Vec3(diag * 1.05f, diag * 0.75f, diag * 1.05f), ctr, {0, 1, 0}, 38.0f, 1920.0f / 1080.0f);
-    RenderSettings hrs;
-    hrs.width = 1920; hrs.height = 1080; hrs.samples = 4; hrs.max_bounces = 3;
+    RenderSettings rrs;
+    rrs.width = 1920; rrs.height = 1080; rrs.samples = 1; rrs.max_bounces = 2;
+    rrs.engine = RenderEngine::Raster;
+    rrs.upscale_2x = true;
+    rrs.bloom_strength = 0.28f;
+    rrs.fxaa = true;
+    t0 = now_ms();
+    auto img_raster1080 = render_scene_rgb(hscene, hcam, rrs);
+    double ms_raster_1080p = now_ms() - t0;
+    (void)img_raster1080;
+
+    RenderSettings hrs = rrs;
+    hrs.samples = 4; hrs.max_bounces = 3;
     hrs.engine = RenderEngine::Hybrid;
-    hrs.upscale_2x = true;
-    hrs.bloom_strength = 0.28f;
-    hrs.fxaa = true;
     t0 = now_ms();
     auto img1080 = render_scene_rgb(hscene, hcam, hrs);
     double ms_hybrid_1080p = now_ms() - t0;
@@ -317,10 +352,13 @@ static int run_benchmark() {
     std::cout << std::fixed << std::setprecision(3)
               << "{\n"
               << "  \"success\": true,\n"
-              << "  \"version\": \"6.0\",\n"
+              << "  \"version\": \"7.0\",\n"
+              << "  \"engine_version\": \"7.0\",\n"
+              << "  \"binary_bytes\": " << bin_bytes << ",\n"
               << "  \"compute_backend\": \"" << json_escape(gpu.info.backend_name) << "\",\n"
               << "  \"compute_device\": \"" << json_escape(gpu.info.device_name) << "\",\n"
               << "  \"gpu_available\": " << (gpu.info.gpu_available ? "true" : "false") << ",\n"
+              << "  \"vulkan_software_skipped\": " << (gpu.info.vulkan_software_skipped ? "true" : "false") << ",\n"
               << "  \"threads\": " << gpu.info.threads << ",\n"
               << "  \"peak_rss_mb\": " << (get_peak_rss_kb() / 1024.0) << ",\n"
               << "  \"spheres_1000_ms\": " << ms_spheres << ",\n"
@@ -328,6 +366,7 @@ static int run_benchmark() {
               << "  \"cad_pipe_ms\": " << ms_cad << ",\n"
               << "  \"cad_v3_ops_ms\": " << ms_cad_v3 << ",\n"
               << "  \"text_3d_ms\": " << ms_text3d << ",\n"
+              << "  \"text_watertight\": " << (text_wt ? "true" : "false") << ",\n"
               << "  \"sdf_smooth_union_ms\": " << ms_sdf << ",\n"
               << "  \"fracture_6shards_ms\": " << ms_fracture << ",\n"
               << "  \"fracture_all_watertight\": " << (fracture_wt ? "true" : "false") << ",\n"
@@ -346,6 +385,7 @@ static int run_benchmark() {
               << "  \"bvh_trace_ms\": " << ms_rays << ",\n"
               << "  \"bvh_mrays_per_sec\": " << mrays_per_sec << ",\n"
               << "  \"pathtrace_640x480_8spp_ms\": " << ms_pathtrace << ",\n"
+              << "  \"raster_1080p_ms\": " << ms_raster_1080p << ",\n"
               << "  \"hybrid_1080p_ms\": " << ms_hybrid_1080p << ",\n"
               << "  \"instancing_10k_ms\": " << ms_inst10k << ",\n"
               << "  \"instancing_10k_visible\": " << istats.visible_draw_items << ",\n"
@@ -371,10 +411,13 @@ static int run_scene_mode(Scene& sc, double load_ms,
                           int samples, int bounces, int frames, int fps,
                           bool custom_fps, bool custom_frames,
                           const RenderSettings& cfg_tmpl, bool movie_preset,
+                          bool sky_set, bool sun_dir_set, bool auto_sfx,
                           float aperture_ovr, float focus_ovr, float shutter_ovr,
                           const ComputeDeviceInfo& dev_info,
                           double t_total) {
     if (custom_fps && fps > 0) sc.fps = fps;
+    if (sky_set) sc.sky_mode = cfg_tmpl.sky_mode;
+    if (sun_dir_set) sc.sun_dir = normalize(cfg_tmpl.sun_dir);
 
     double phys_ms = 0.0;
     if (do_physics || sc.has_simulation_work()) {
@@ -386,6 +429,12 @@ static int run_scene_mode(Scene& sc, double load_ms,
     }
 
     if (eval_time > 0.0f) sc.evaluate_at_time(eval_time);
+
+    if (cfg_tmpl.auto_frame) {
+        int fw = custom_size ? width : (movie_preset ? 1920 : 1280);
+        int fh = custom_size ? height : (movie_preset ? 1080 : 720);
+        sc.auto_frame_camera(static_cast<float>(fw) / static_cast<float>(std::max(1, fh)), cfg_tmpl.cinema_bars);
+    }
 
     int total_verts = 0, total_tris = 0;
     bool all_manifold = true, all_watertight = true;
@@ -417,15 +466,20 @@ static int run_scene_mode(Scene& sc, double load_ms,
     out << std::fixed << std::setprecision(4);
     out << "{\n"
         << "  \"success\": true,\n"
-        << "  \"version\": \"6.0\",\n"
+        << "  \"version\": \"7.0\",\n"
+        << "  \"engine_version\": \"7.0\",\n"
         << "  \"mode\": \"scene\",\n"
         << "  \"scene_name\": \"" << json_escape(sc.name) << "\",\n"
         << "  \"engine\": \"" << engine_name(cfg_tmpl.engine) << "\",\n"
+        << "  \"sky\": \"" << sky_mode_name(sc.sky_mode) << "\",\n"
         << "  \"upscale_2x\": " << (cfg_tmpl.upscale_2x ? "true" : "false") << ",\n"
+        << "  \"frame_gen\": " << cfg_tmpl.frame_gen << ",\n"
+        << "  \"auto_frame\": " << (cfg_tmpl.auto_frame ? "true" : "false") << ",\n"
         << "  \"cinema_bars\": " << (cfg_tmpl.cinema_bars ? "true" : "false") << ",\n"
         << "  \"backend\": \"" << json_escape(dev_info.backend_name) << "\",\n"
         << "  \"device\": \"" << json_escape(dev_info.device_name) << "\",\n"
         << "  \"gpu_available\": " << (dev_info.gpu_available ? "true" : "false") << ",\n"
+        << "  \"vulkan_software_skipped\": " << (dev_info.vulkan_software_skipped ? "true" : "false") << ",\n"
         << "  \"object_count\": " << sc.objects.size() << ",\n"
         << "  \"instance_count\": " << sc.instances.size() << ",\n"
         << "  \"total_vert_count\": " << total_verts << ",\n"
@@ -545,13 +599,31 @@ static int run_scene_mode(Scene& sc, double load_ms,
         vrs.height = vh;
         vrs.samples = samples;
         vrs.max_bounces = bounces;
-        if (!render_scene_video_mp4(sc, out_video, vw, vh, frames, vfps, samples, bounces,
-                                    audio_path, aperture_ovr, focus_ovr, shutter_ovr, &vrs))
+
+        std::string effective_audio = audio_path;
+        std::string tmp_sfx_wav;
+        bool synthesized_sfx = false;
+        if (auto_sfx && effective_audio.empty()) {
+            tmp_sfx_wav = "/tmp/axm_auto_sfx_" + std::to_string(static_cast<long>(getpid())) + ".wav";
+            float video_dur = static_cast<float>(std::max(1, frames)) / static_cast<float>(std::max(1, vfps));
+            if (synthesise_physics_sfx_wav(sc, tmp_sfx_wav, std::max(0.25f, video_dur)) && file_size(tmp_sfx_wav) > 44) {
+                effective_audio = tmp_sfx_wav;
+                synthesized_sfx = true;
+            }
+        }
+
+        bool vid_ok = render_scene_video_mp4(sc, out_video, vw, vh, frames, vfps, samples, bounces,
+                                             effective_audio, aperture_ovr, focus_ovr, shutter_ovr, &vrs);
+        if (!tmp_sfx_wav.empty()) std::remove(tmp_sfx_wav.c_str());
+        if (!vid_ok) {
             throw std::runtime_error("Failed to render animated scene MP4: " + out_video);
+        }
         verify_written_file(out_video, "Scene MP4 video");
         out << ",\n  \"video\": {\"path\": \"" << json_escape(out_video) << "\", \"width\": " << vw
             << ", \"height\": " << vh << ", \"frames\": " << frames << ", \"fps\": " << vfps
-            << ", \"audio_muxed\": " << (!audio_path.empty() ? "true" : "false")
+            << ", \"frame_gen\": " << vrs.frame_gen
+            << ", \"audio_muxed\": " << (!effective_audio.empty() ? "true" : "false")
+            << ", \"auto_sfx\": " << (synthesized_sfx ? "true" : "false")
             << ", \"bytes\": " << file_size(out_video) << ", \"render_ms\": " << (now_ms() - t_r) << "}";
     }
 
@@ -587,13 +659,25 @@ int main(int argc, char** argv) {
     bool cinema_bars = false;
     bool fxaa = true;
     float bloom_strength = 0.25f;
+    float chromatic_aberration = 0.0f;
+    float temperature = 0.0f;
+    float saturation = 1.04f;
+    float contrast = 1.0f;
+    SkyMode sky_mode = SkyMode::Studio;
+    bool sky_set = false;
+    Vec3 sun_dir{0.55f, 0.45f, 0.42f};
+    bool sun_dir_set = false;
+    int frame_gen = 1;
+    bool frame_gen_set = false;
+    bool auto_frame = false;
+    bool auto_sfx = false;
 
     std::string out_glb, out_stl, out_obj, out_kineta, out_preview, out_render, out_thumb, out_video;
     std::string events_json, audio_path;
     std::string preset = "youtube";
     std::string title = "AXM-BLENDER 3D";
     std::string subtitle = "ZERO-GPU STUDIO ENGINE";
-    std::string badge = "V6.0";
+    std::string badge = "V7.0";
 
     int width = 320, height = 240, samples = 8, bounces = 4, frames = 48, fps = 24;
     bool custom_size = false, custom_fps = false, custom_frames = false;
@@ -612,8 +696,17 @@ int main(int argc, char** argv) {
             else if (arg == "--build") build_prim = need("--build");
             else if (arg == "--engine") { engine = parse_engine(need("--engine")); engine_specified = true; }
             else if (arg == "--upscale") upscale_2x = true;
+            else if (arg == "--frame-gen") { frame_gen = std::clamp(std::stoi(need("--frame-gen")), 1, 3); frame_gen_set = true; }
+            else if (arg == "--auto-frame") auto_frame = true;
+            else if (arg == "--auto-sfx") auto_sfx = true;
+            else if (arg == "--sky") { sky_mode = parse_sky_mode(need("--sky")); sky_set = true; }
+            else if (arg == "--sun-dir") { sun_dir = normalize(parse_vec3_csv(need("--sun-dir"), "--sun-dir")); sun_dir_set = true; }
             else if (arg == "--cinema-bars") cinema_bars = true;
             else if (arg == "--bloom") bloom_strength = std::max(0.0f, std::stof(need("--bloom")));
+            else if (arg == "--chromatic") chromatic_aberration = std::clamp(std::stof(need("--chromatic")), 0.0f, 3.0f);
+            else if (arg == "--temp") temperature = std::clamp(std::stof(need("--temp")), -1.0f, 1.0f);
+            else if (arg == "--saturation") saturation = std::clamp(std::stof(need("--saturation")), 0.0f, 2.5f);
+            else if (arg == "--contrast") contrast = std::clamp(std::stof(need("--contrast")), 0.4f, 2.0f);
             else if (arg == "--no-fxaa") fxaa = false;
             else if (arg == "--fxaa") fxaa = true;
             else if (arg == "--size") build_size = std::stof(need("--size"));
@@ -658,10 +751,11 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (do_benchmark) return run_benchmark();
+    if (do_benchmark) return run_benchmark(argv[0]);
 
     bool movie_preset = (preset == "movie");
     if (movie_preset && !engine_specified) engine = RenderEngine::Hybrid;
+    if (movie_preset && !frame_gen_set) frame_gen = 2;
 
     RenderSettings cfg_tmpl;
     cfg_tmpl.wireframe = wireframe;
@@ -672,6 +766,15 @@ int main(int argc, char** argv) {
     cfg_tmpl.bloom_strength = bloom_strength;
     cfg_tmpl.fxaa = fxaa;
     cfg_tmpl.cinema_bars = cinema_bars;
+    cfg_tmpl.sky_mode = sky_mode;
+    cfg_tmpl.sun_dir = sun_dir;
+    cfg_tmpl.chromatic_aberration = chromatic_aberration;
+    cfg_tmpl.temperature = temperature;
+    cfg_tmpl.saturation = saturation;
+    cfg_tmpl.contrast = contrast;
+    cfg_tmpl.shutter_angle = (shutter_ovr > 0.0f) ? 0.5f : 0.0f;
+    cfg_tmpl.frame_gen = frame_gen;
+    cfg_tmpl.auto_frame = auto_frame;
 
     ComputeBackend gpu;
 
@@ -689,6 +792,7 @@ int main(int argc, char** argv) {
                                       out_glb, out_stl, out_obj, out_kineta, out_preview, out_render, out_video,
                                       events_json, audio_path, width, height, custom_size, samples, bounces,
                                       frames, fps, custom_fps, custom_frames, cfg_tmpl, movie_preset,
+                                      sky_set, sun_dir_set, auto_sfx,
                                       aperture_ovr, focus_ovr, shutter_ovr, gpu.info, t_total);
             }
             pipe_src = sres.payload;
@@ -701,6 +805,7 @@ int main(int argc, char** argv) {
                                   out_glb, out_stl, out_obj, out_kineta, out_preview, out_render, out_video,
                                   events_json, audio_path, width, height, custom_size, samples, bounces,
                                   frames, fps, custom_fps, custom_frames, cfg_tmpl, movie_preset,
+                                  sky_set, sun_dir_set, auto_sfx,
                                   aperture_ovr, focus_ovr, shutter_ovr, gpu.info, t_total);
         }
 
@@ -730,9 +835,11 @@ int main(int argc, char** argv) {
         out << std::fixed << std::setprecision(4);
         out << "{\n"
             << "  \"success\": true,\n"
-            << "  \"version\": \"6.0\",\n"
+            << "  \"version\": \"7.0\",\n"
+            << "  \"engine_version\": \"7.0\",\n"
             << "  \"engine\": \"" << engine_name(engine) << "\",\n"
             << "  \"backend\": \"" << json_escape(gpu.info.backend_name) << "\",\n"
+            << "  \"vulkan_software_skipped\": " << (gpu.info.vulkan_software_skipped ? "true" : "false") << ",\n"
             << "  \"script_executed\": " << (used_script ? "true" : "false") << ",\n"
             << "  \"external_axmc_used\": " << (used_external_axmc ? "true" : "false") << ",\n"
             << "  \"vert_count\": " << topo.vert_count << ",\n"

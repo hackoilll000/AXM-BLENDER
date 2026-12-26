@@ -140,6 +140,81 @@ public:
     }
 };
 
+enum class SkyMode { Studio, Sun, Night };
+
+inline SkyMode parse_sky_mode(const std::string& s) {
+    if (s == "sun" || s == "day" || s == "nishita" || s == "physical") return SkyMode::Sun;
+    if (s == "night" || s == "stars") return SkyMode::Night;
+    return SkyMode::Studio;
+}
+
+inline const char* sky_mode_name(SkyMode m) {
+    if (m == SkyMode::Sun) return "sun";
+    if (m == SkyMode::Night) return "night";
+    return "studio";
+}
+
+// Physically-based Nishita/Preetham atmospheric Rayleigh + Mie sky & Night starfield
+inline Vec3 sample_physical_sky(const Vec3& dir_in, const Vec3& sun_dir_in, float turbidity = 2.5f, bool night_mode = false) {
+    Vec3 d = normalize(dir_in);
+    Vec3 sun = normalize(sun_dir_in);
+
+    if (night_mode) {
+        float zenith = std::clamp(d.y, 0.0f, 1.0f);
+        Vec3 night_grad = lerp(Vec3(0.015f, 0.022f, 0.042f), Vec3(0.004f, 0.007f, 0.018f), std::sqrt(zenith));
+        // Moon glow
+        float cos_m = std::max(0.0f, dot(d, sun));
+        Vec3 moon = Vec3(0.55f, 0.68f, 0.92f) * (std::pow(cos_m, 48.0f) * 1.4f);
+        if (cos_m > 0.99975f) moon += Vec3(2.8f, 3.0f, 3.4f);
+        // Subtle deterministic procedural starfield above horizon
+        Vec3 stars(0, 0, 0);
+        if (d.y > 0.04f) {
+            int sx = static_cast<int>(std::floor(d.x * 180.0f));
+            int sy = static_cast<int>(std::floor(d.y * 180.0f));
+            int sz = static_cast<int>(std::floor(d.z * 180.0f));
+            uint32_t h = static_cast<uint32_t>(sx) * 73856093u ^ static_cast<uint32_t>(sy) * 19349663u ^ static_cast<uint32_t>(sz) * 83492791u;
+            h = (h ^ (h >> 15u)) * 2246822519u;
+            if ((h & 1023u) < 4u) {
+                float bright = (0.35f + ((h >> 10u) & 255u) / 255.0f * 1.4f) * std::min(1.0f, d.y * 5.0f);
+                stars = Vec3(0.85f, 0.90f, 1.0f) * bright;
+            }
+        }
+        if (d.y < 0.0f) {
+            return lerp(night_grad, Vec3(0.008f, 0.010f, 0.015f), std::min(1.0f, -d.y * 6.0f));
+        }
+        return night_grad + moon + stars;
+    }
+
+    float y = std::max(0.02f, d.y);
+    float cos_theta = std::clamp(dot(d, sun), -1.0f, 1.0f);
+    float sun_elev = std::clamp(sun.y, -0.05f, 1.0f);
+    float turb = std::clamp(turbidity, 1.2f, 6.0f);
+
+    // Rayleigh zenith-to-horizon scatter
+    Vec3 zenith_col = lerp(Vec3(0.28f, 0.36f, 0.62f), Vec3(0.14f, 0.34f, 0.82f), std::clamp(sun_elev * 2.2f, 0.0f, 1.0f));
+    Vec3 horiz_col  = lerp(Vec3(0.95f, 0.56f, 0.32f), Vec3(0.62f, 0.78f, 0.96f), std::clamp(sun_elev * 1.8f, 0.0f, 1.0f));
+    float ray_t = std::pow(1.0f - y, 2.4f);
+    Vec3 sky = lerp(zenith_col, horiz_col, ray_t) * (0.55f + 0.65f * std::max(0.15f, sun_elev));
+
+    // Mie forward scatter aureole around sun
+    float mie_g = 0.78f - 0.04f * (turb - 2.0f);
+    float mie_denom = std::max(1e-3f, 1.0f + mie_g * mie_g - 2.0f * mie_g * cos_theta);
+    float mie = ((1.0f - mie_g * mie_g) / (4.0f * static_cast<float>(PI) * std::pow(mie_denom, 1.5f))) * 0.14f * turb;
+    Vec3 sun_tint = lerp(Vec3(1.0f, 0.58f, 0.25f), Vec3(1.0f, 0.95f, 0.86f), std::clamp(sun_elev * 2.5f, 0.0f, 1.0f));
+    sky += sun_tint * mie;
+
+    // Crisp solar disc (~0.55 deg)
+    if (cos_theta > 0.99985f && d.y > -0.02f) {
+        sky += sun_tint * 12.0f;
+    }
+
+    if (d.y < 0.0f) {
+        Vec3 ground_col = horiz_col * 0.22f;
+        sky = lerp(horiz_col * 0.65f, ground_col, std::clamp(-d.y * 4.5f, 0.0f, 1.0f));
+    }
+    return sky;
+}
+
 } // namespace axm
 
 #endif

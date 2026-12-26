@@ -25,6 +25,7 @@ struct Material {
     std::string texture = "none"; // none|wood|brushed_metal|carbon_fiber|marble|concrete|checker|noise_bump|image
     float texture_scale = 1.0f;
     float bump_strength = 0.0f;
+    bool triplanar = false;
     std::string albedo_map;
     std::string normal_map;
     std::string roughness_map;

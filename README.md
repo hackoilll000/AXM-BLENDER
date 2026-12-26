@@ -1,11 +1,11 @@
-# AXM-BLENDER Studio & Native CAD Engine v6.0
+# AXM-BLENDER Studio & Native CAD Engine v7.0
 
-![AXM-BLENDER Banner](https://img.shields.io/badge/AXM--BLENDER-v6.0-orange?style=for-the-badge&logo=blender)
+![AXM-BLENDER Banner](https://img.shields.io/badge/AXM--BLENDER-v7.0--Hyper--Cinema-orange?style=for-the-badge&logo=blender)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.0%2B-blue?logo=typescript)](https://www.typescriptlang.org/)
 [![Vite](https://img.shields.io/badge/Vite-8.3-purple?logo=vite)](https://vitejs.dev/)
 
-**AXM-BLENDER v6.0 ("Cinema Pro + Hyper-Speed Engine")** is a zero-GPU native 3D CAD, SDF/text/SVG modeling, skeletal LBS & 2-bone IK animation, deterministic rigid-body/cloth/3D-voxel-fluid physics, 10k+ instancing + auto-LOD + frustum-culled rendering (`hybrid` / `raster` / `pathtrace`), 2× CAS upscaling, ACES compositor, AXM-LANG procedural scripting (`--axm-script`), and 13-tool MCP engine paired with an interactive Three.js sculpting & physics React studio.
+**AXM-BLENDER v7.0 ("Hyper-Cinema Edition")** is a zero-GPU native 3D CAD, TrueType SFNT 3D text/SVG modeling, skeletal LBS & 2-bone IK animation, deterministic rigid-body/cloth/fluid physics, Nishita physical sky (`--sky studio|sun|night`), triplanar PBR mapping, 10k+ instancing + auto-LOD + frustum-culled rendering (`hybrid` / `raster` / `pathtrace`), 2× CAS upscaling, ACES + Dual-Kawase bloom compositor, procedural 44.1 kHz WAV `--auto-sfx` synthesis, motion-vector `--frame-gen`, and 13-tool MCP engine paired with an interactive Three.js sculpting & physics React studio.
 
 ---
 
@@ -15,20 +15,20 @@ Measured directly on this machine (`2` vCPU, OpenMP, `g++ -O3 -march=native -fop
 
 | Metric / Workload | Measured Result |
 | :--- | :--- |
-| **Stripped Native Binary (`./axm-blender-cli`)** | **1.04 MiB** (1,089,080 bytes) |
-| **Cold Start (`--build box --topology`)** | **4.64 ms** min / **5.45 ms** avg |
-| **1,000 UV Spheres (480,000 triangles)** | **14.10 ms** |
-| **4-Op Pipe DSL (`box \|> bevel \|> shell \|> cut`)** | **1.31 ms** (`V=301`, `F=598`, watertight) |
-| **3D Extruded Text (`make_text_3d("AXM", 2.5, 0.25)`)** | **0.15 ms** (watertight) |
-| **SDF Smooth Union (`sdf_smooth_union`)** | **32.82 ms** |
-| **Voronoi Mesh Fracture (`fracture(6)`)** | **2.70 ms** (all 6 shards watertight, `open_edges=0`) |
-| **60-Frame Physics + PBD Cloth + Particle VFX Sim** | **25.94 ms** |
-| **Half-Edge Manifold & Watertight Validator** | **0.44 ms** (`open=0`, `non_manifold=0`, `euler=2`) |
-| **SAH BVH Build (385 nodes) & 500k Ray Trace** | **0.44 ms** build / **7.90 MRays/s** (`500,000/500,000` hits) |
-| **640×480 8-SPP DoF Path Trace + Denoiser** | **1,205.86 ms** |
-| **Hybrid 1080p Frame Render (`--engine hybrid --upscale`)** | **1,205.76 ms** (`1920×1080` w/ Bloom + ACES + FXAA) |
-| **10,000 Instanced Meshes (`--engine raster --upscale`)** | **494.64 – 539.13 ms** (`2,903–2,938` visible, `7,063–7,098` culled, **45.15 MB** peak RSS) |
-| **Cinema 1080p60 Movie Preset (`--preset movie --upscale --cinema-bars`)** | Verified `1920×1080 @ 60 fps` H.264 MP4 via `ffprobe` |
+| **Stripped Native Binary (`./axm-blender-cli`)** | **1.14 MiB** (1,191,688 bytes) |
+| **Cold Start (`--build box --topology`)** | **4.62 ms** min / **5.12 ms** avg |
+| **1,000 UV Spheres (480,000 triangles)** | **14.65 ms** |
+| **4-Op Pipe DSL (`box \|> bevel \|> shell \|> cut`)** | **1.24 ms** (`V=301`, `F=598`, watertight) |
+| **3D Extruded Text (`make_text_3d("AXM", 4.0, 0.8)`)** | **1.70 ms** (watertight, TrueType SFNT) |
+| **SDF Smooth Union (`sdf_smooth_union`)** | **31.94 ms** |
+| **Voronoi Mesh Fracture (`fracture(6)`)** | **2.73 ms** (all 6 shards watertight, `open_edges=0`) |
+| **60-Frame Physics + Swept Substeps + Sleep Damping** | **25.20 ms** |
+| **Half-Edge Manifold & Watertight Validator** | **0.35 ms** (`open=0`, `non_manifold=0`, `euler=2`) |
+| **SAH BVH Build (385 nodes) & 500k Ray Trace** | **0.41 ms** build / **6.55 MRays/s** (`500,000/500,000` hits) |
+| **640×480 8-SPP DoF Path Trace + Denoiser** | **971.45 ms** |
+| **Raster 1080p Frame Render (`--engine raster --upscale`)** | **229.92 ms** (`1920×1080` w/ ShadowCache + SSAO + SSR) |
+| **10,000 Instanced Meshes (`--engine raster --upscale`)** | **492.08 ms** (`2,903` visible, `7,098` culled, **126.6 MB** peak RSS) |
+| **Cinema 1080p60 Movie Preset (`--preset movie --upscale --cinema-bars --auto-sfx`)** | Verified `1920×1080 @ 60 fps` H.264 MP4 + AAC audio stream via `ffprobe` |
 
 Reproduce `--benchmark` anytime via `./axm-blender-cli --benchmark` or rebuild with `npm run build:native`.
 

@@ -9,12 +9,13 @@
 
 namespace axm {
 
-enum class Easing { Linear, EaseInOut, CubicBezier, Spring };
+enum class Easing { Linear, EaseInOut, CubicBezier, Spring, CatmullRom };
 
 inline Easing parse_easing(const std::string& s) {
     if (s == "linear") return Easing::Linear;
     if (s == "cubic_bezier" || s == "bezier") return Easing::CubicBezier;
     if (s == "spring") return Easing::Spring;
+    if (s == "catmull_rom" || s == "catmull" || s == "spline" || s == "smooth_spline") return Easing::CatmullRom;
     return Easing::EaseInOut;
 }
 
@@ -24,6 +25,7 @@ inline float eval_easing(Easing e, float t) {
         case Easing::Linear:
             return t;
         case Easing::EaseInOut:
+        case Easing::CatmullRom:
             return t * t * (3.0f - 2.0f * t);
         case Easing::CubicBezier: {
             // Smooth S-curve cubic bezier approximation (0.42, 0.0, 0.58, 1.0)
@@ -36,6 +38,12 @@ inline float eval_easing(Easing e, float t) {
         }
     }
     return t;
+}
+
+inline Vec3 smooth_damp_vec3(const Vec3& current, const Vec3& target, float smooth_time, float dt) {
+    if (smooth_time <= 1e-5f || dt <= 0.0f) return target;
+    float alpha = 1.0f - std::exp(-dt / smooth_time);
+    return current + (target - current) * std::clamp(alpha, 0.0f, 1.0f);
 }
 
 template <typename T>
@@ -66,7 +74,20 @@ struct AnimTrack {
             const auto& k1 = keys[i + 1];
             if (t >= k0.time && t <= k1.time) {
                 float span = std::max(1e-6f, k1.time - k0.time);
-                float u = eval_easing(k1.easing, (t - k0.time) / span);
+                float raw_u = std::clamp((t - k0.time) / span, 0.0f, 1.0f);
+                if (k1.easing == Easing::CatmullRom && keys.size() >= 3) {
+                    const T& p0 = (i > 0) ? keys[i - 1].value : (k0.value - (k1.value - k0.value));
+                    const T& p1 = k0.value;
+                    const T& p2 = k1.value;
+                    const T& p3 = (i + 2 < keys.size()) ? keys[i + 2].value : (k1.value + (k1.value - k0.value));
+                    float u2 = raw_u * raw_u;
+                    float u3 = u2 * raw_u;
+                    return ((p1 * 2.0f) +
+                            (p2 - p0) * raw_u +
+                            (p0 * 2.0f - p1 * 5.0f + p2 * 4.0f - p3) * u2 +
+                            (p1 * 3.0f - p0 - p2 * 3.0f + p3) * u3) * 0.5f;
+                }
+                float u = eval_easing(k1.easing, raw_u);
                 return k0.value + (k1.value - k0.value) * u;
             }
         }

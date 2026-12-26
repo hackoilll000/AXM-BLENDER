@@ -208,24 +208,36 @@ inline Mesh extrude_contours_z(const std::vector<Vec2>& raw_outer,
     auto cap_tris = triangulate_poly_with_holes(outer, holes, merged_pts);
     if (cap_tris.empty()) return Mesh{};
 
-    // Use clean beveled walls only when there are no holes and bevel > 0 (guaranteed no self-overlap);
-    // otherwise extrude directly along Z cleanly.
+    // Validate inset polygon stays positive non-degenerate area and zero self-intersections
+    auto has_self_intersection = [](const std::vector<Vec2>& poly) -> bool {
+        size_t n = poly.size();
+        for (size_t i = 0; i < n; ++i) {
+            Vec2 a = poly[i], b = poly[(i + 1) % n];
+            for (size_t j = i + 2; j < n; ++j) {
+                if (i == 0 && j == n - 1) continue;
+                Vec2 c = poly[j], d = poly[(j + 1) % n];
+                if (segs_intersect_proper(a, b, c, d)) return true;
+            }
+        }
+        return false;
+    };
+
     float half_d = std::max(0.05f, depth) * 0.5f;
-    float bev = std::min(std::max(0.0f, bevel), half_d * 0.4f);
+    float bev = std::min(std::max(0.0f, bevel), half_d * 0.35f);
 
     Mesh m;
     if (holes.empty() && bev > 0.01f && outer.size() >= 3) {
-        std::vector<Vec2> inset_outer = inset_ccw_polygon(outer, bev);
-        // Validate inset polygon stays positive non-degenerate area
-        if (signed_area(inset_outer) > signed_area(outer) * 0.15) {
+        float try_bev = std::min(bev, 0.14f);
+        std::vector<Vec2> inset_outer = inset_ccw_polygon(outer, try_bev);
+        if (signed_area(inset_outer) > signed_area(outer) * 0.25 && !has_self_intersection(inset_outer)) {
             int n = static_cast<int>(outer.size());
             m.verts.reserve(static_cast<size_t>(n) * 4);
             // Ring 0: back cap inset (-half_d)
             for (const auto& p : inset_outer) m.verts.push_back({p.x, p.y, -half_d});
             // Ring 1: back bevel shoulder (-half_d + bev)
-            for (const auto& p : outer) m.verts.push_back({p.x, p.y, -half_d + bev});
+            for (const auto& p : outer) m.verts.push_back({p.x, p.y, -half_d + try_bev});
             // Ring 2: front bevel shoulder (+half_d - bev)
-            for (const auto& p : outer) m.verts.push_back({p.x, p.y, half_d - bev});
+            for (const auto& p : outer) m.verts.push_back({p.x, p.y, half_d - try_bev});
             // Ring 3: front cap inset (+half_d)
             for (const auto& p : inset_outer) m.verts.push_back({p.x, p.y, half_d});
 
@@ -238,13 +250,17 @@ inline Mesh extrude_contours_z(const std::vector<Vec2>& raw_outer,
                 }
             }
             auto icaps = cad_detail::ear_clip_ccw(inset_outer);
-            for (const auto& ct : icaps) {
-                m.tris.push_back({ct[0], ct[2], ct[1]}); // back -Z
-                m.tris.push_back({3 * n + ct[0], 3 * n + ct[1], 3 * n + ct[2]}); // front +Z
+            if (!icaps.empty()) {
+                for (const auto& ct : icaps) {
+                    m.tris.push_back({ct[0], ct[2], ct[1]}); // back -Z
+                    m.tris.push_back({3 * n + ct[0], 3 * n + ct[1], 3 * n + ct[2]}); // front +Z
+                }
+                m.ensure_outward_winding();
+                m.recompute_bounds_and_normals();
+                return m;
             }
-            m.ensure_outward_winding();
-            m.recompute_bounds_and_normals();
-            return m;
+            m.verts.clear();
+            m.tris.clear();
         }
     }
 
@@ -282,7 +298,360 @@ inline Mesh extrude_contours_z(const std::vector<Vec2>& raw_outer,
     return m;
 }
 
-// Crisp bitmap-to-contour connected-quad extrusion (guarantees every single ASCII character is legible, manifold, beveled & watertight)
+// =====================================================================
+// Zero-Dependency TrueType SFNT Parser (cmap + loca + glyf + hmtx)
+// =====================================================================
+struct TrueTypeFont {
+    std::vector<uint8_t> data;
+    bool loaded = false;
+    uint16_t units_per_em = 2048;
+    uint16_t num_glyphs = 0;
+    uint16_t num_hmetrics = 0;
+    int16_t index_to_loc_format = 1;
+    uint32_t loca_off = 0, loca_len = 0;
+    uint32_t glyf_off = 0, glyf_len = 0;
+    uint32_t hmtx_off = 0, hmtx_len = 0;
+    uint32_t cmap_sub_off = 0;
+    uint16_t cmap_format = 0;
+
+    uint16_t u16(size_t o) const {
+        if (o + 2 > data.size()) return 0;
+        return static_cast<uint16_t>((data[o] << 8) | data[o + 1]);
+    }
+    int16_t i16(size_t o) const { return static_cast<int16_t>(u16(o)); }
+    uint32_t u32(size_t o) const {
+        if (o + 4 > data.size()) return 0;
+        return (static_cast<uint32_t>(data[o]) << 24) | (static_cast<uint32_t>(data[o + 1]) << 16) |
+               (static_cast<uint32_t>(data[o + 2]) << 8) | static_cast<uint32_t>(data[o + 3]);
+    }
+
+    bool init_from_paths() {
+        static const char* kPaths[] = {
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+            "/System/Library/Fonts/Helvetica.ttc"
+        };
+        for (const char* p : kPaths) {
+            std::ifstream ifs(p, std::ios::binary | std::ios::ate);
+            if (!ifs.is_open()) continue;
+            auto sz = ifs.tellg();
+            if (sz <= 64 || sz > 16 * 1024 * 1024) continue;
+            data.resize(static_cast<size_t>(sz));
+            ifs.seekg(0);
+            ifs.read(reinterpret_cast<char*>(data.data()), sz);
+            if (parse_tables()) {
+                loaded = true;
+                return true;
+            }
+            data.clear();
+        }
+        return false;
+    }
+
+    bool parse_tables() {
+        if (data.size() < 12) return false;
+        uint16_t num_tables = u16(4);
+        if (12u + num_tables * 16u > data.size()) return false;
+        uint32_t head_off = 0, maxp_off = 0, hhea_off = 0, cmap_off = 0;
+        for (uint16_t i = 0; i < num_tables; ++i) {
+            size_t rec = 12u + i * 16u;
+            uint32_t tag = u32(rec);
+            uint32_t off = u32(rec + 8);
+            uint32_t len = u32(rec + 12);
+            if (off + len > data.size()) continue;
+            if (tag == 0x68656164u) head_off = off; // head
+            else if (tag == 0x6D617870u) maxp_off = off; // maxp
+            else if (tag == 0x68686561u) hhea_off = off; // hhea
+            else if (tag == 0x686D7478u) { hmtx_off = off; hmtx_len = len; } // hmtx
+            else if (tag == 0x6C6F6361u) { loca_off = off; loca_len = len; } // loca
+            else if (tag == 0x676C7966u) { glyf_off = off; glyf_len = len; } // glyf
+            else if (tag == 0x636D6170u) cmap_off = off; // cmap
+        }
+        if (!head_off || !maxp_off || !loca_off || !glyf_off || !cmap_off) return false;
+        units_per_em = std::max<uint16_t>(64, u16(head_off + 18));
+        index_to_loc_format = i16(head_off + 50);
+        num_glyphs = u16(maxp_off + 4);
+        if (hhea_off) num_hmetrics = u16(hhea_off + 34);
+
+        uint16_t num_enc = u16(cmap_off + 2);
+        uint32_t best_sub = 0;
+        int best_pri = -1;
+        for (uint16_t i = 0; i < num_enc; ++i) {
+            size_t rec = cmap_off + 4u + i * 8u;
+            uint16_t pid = u16(rec);
+            uint16_t eid = u16(rec + 2);
+            uint32_t sub = cmap_off + u32(rec + 4);
+            if (sub + 4 > data.size()) continue;
+            uint16_t fmt = u16(sub);
+            int pri = -1;
+            if (pid == 3 && eid == 10 && fmt == 12) pri = 4;
+            else if (pid == 3 && eid == 1 && fmt == 4) pri = 3;
+            else if (pid == 0 && (eid == 3 || eid == 4) && (fmt == 4 || fmt == 12)) pri = 2;
+            if (pri > best_pri) {
+                best_pri = pri;
+                best_sub = sub;
+                cmap_format = fmt;
+            }
+        }
+        cmap_sub_off = best_sub;
+        return cmap_sub_off != 0;
+    }
+
+    uint16_t codepoint_to_gid(uint32_t cp) const {
+        if (!loaded || !cmap_sub_off) return 0;
+        if (cmap_format == 4) {
+            uint16_t seg_count = u16(cmap_sub_off + 6) / 2;
+            size_t end_off = cmap_sub_off + 14u;
+            size_t start_off = end_off + seg_count * 2u + 2u;
+            size_t delta_off = start_off + seg_count * 2u;
+            size_t range_off = delta_off + seg_count * 2u;
+            for (uint16_t i = 0; i < seg_count; ++i) {
+                uint16_t ec = u16(end_off + i * 2u);
+                if (cp > ec) continue;
+                uint16_t sc = u16(start_off + i * 2u);
+                if (cp < sc) return 0;
+                int16_t delta = i16(delta_off + i * 2u);
+                uint16_t ro = u16(range_off + i * 2u);
+                if (ro == 0) return static_cast<uint16_t>((static_cast<int>(cp) + delta) & 0xFFFF);
+                size_t addr = range_off + i * 2u + ro + (cp - sc) * 2u;
+                uint16_t gid = u16(addr);
+                if (gid == 0) return 0;
+                return static_cast<uint16_t>((static_cast<int>(gid) + delta) & 0xFFFF);
+            }
+            return 0;
+        } else if (cmap_format == 12) {
+            uint32_t n_groups = u32(cmap_sub_off + 12);
+            for (uint32_t i = 0; i < n_groups; ++i) {
+                size_t rec = cmap_sub_off + 16u + i * 12u;
+                uint32_t sc = u32(rec), ec = u32(rec + 4), sg = u32(rec + 8);
+                if (cp >= sc && cp <= ec) return static_cast<uint16_t>(sg + (cp - sc));
+            }
+        }
+        return 0;
+    }
+
+    float glyph_advance(uint16_t gid) const {
+        if (!hmtx_off || num_hmetrics == 0) return static_cast<float>(units_per_em) * 0.6f;
+        uint16_t idx = std::min<uint16_t>(gid, num_hmetrics - 1);
+        return static_cast<float>(u16(hmtx_off + idx * 4u));
+    }
+
+    bool glyph_range(uint16_t gid, uint32_t& out_off, uint32_t& out_end) const {
+        if (gid >= num_glyphs) return false;
+        if (index_to_loc_format == 0) {
+            uint32_t a = u16(loca_off + gid * 2u) * 2u;
+            uint32_t b = u16(loca_off + (gid + 1u) * 2u) * 2u;
+            out_off = glyf_off + a;
+            out_end = glyf_off + b;
+        } else {
+            uint32_t a = u32(loca_off + gid * 4u);
+            uint32_t b = u32(loca_off + (gid + 1u) * 4u);
+            out_off = glyf_off + a;
+            out_end = glyf_off + b;
+        }
+        return out_end > out_off && out_end <= data.size();
+    }
+
+    void extract_glyph_contours(uint16_t gid, float m00, float m01, float m10, float m11, float tx, float ty,
+                                std::vector<std::vector<Vec2>>& out_loops, int depth = 0) const {
+        if (depth > 4) return;
+        uint32_t go = 0, ge = 0;
+        if (!glyph_range(gid, go, ge)) return;
+        int16_t n_contours = i16(go);
+        if (n_contours == 0) return;
+
+        if (n_contours > 0) {
+            size_t p = go + 10u;
+            std::vector<uint16_t> end_pts(n_contours);
+            for (int i = 0; i < n_contours; ++i) {
+                end_pts[i] = u16(p);
+                p += 2u;
+            }
+            int n_pts = static_cast<int>(end_pts.back()) + 1;
+            uint16_t instr_len = u16(p);
+            p += 2u + instr_len;
+            if (p >= ge || n_pts <= 0 || n_pts > 8192) return;
+
+            std::vector<uint8_t> flags(n_pts, 0);
+            for (int i = 0; i < n_pts && p < ge;) {
+                uint8_t f = data[p++];
+                flags[i++] = f;
+                if (f & 8) {
+                    uint8_t rep = (p < ge) ? data[p++] : 0;
+                    while (rep-- > 0 && i < n_pts) flags[i++] = f;
+                }
+            }
+
+            std::vector<int> xs(n_pts, 0), ys(n_pts, 0);
+            int cx = 0;
+            for (int i = 0; i < n_pts; ++i) {
+                uint8_t f = flags[i];
+                int dx = 0;
+                if (f & 2) {
+                    uint8_t b = (p < ge) ? data[p++] : 0;
+                    dx = (f & 16) ? b : -static_cast<int>(b);
+                } else if (!(f & 16)) {
+                    dx = i16(p);
+                    p += 2u;
+                }
+                cx += dx;
+                xs[i] = cx;
+            }
+            int cy = 0;
+            for (int i = 0; i < n_pts; ++i) {
+                uint8_t f = flags[i];
+                int dy = 0;
+                if (f & 4) {
+                    uint8_t b = (p < ge) ? data[p++] : 0;
+                    dy = (f & 32) ? b : -static_cast<int>(b);
+                } else if (!(f & 32)) {
+                    dy = i16(p);
+                    p += 2u;
+                }
+                cy += dy;
+                ys[i] = cy;
+            }
+
+            int start = 0;
+            for (int c = 0; c < n_contours; ++c) {
+                int end = static_cast<int>(end_pts[c]);
+                int cnt = end - start + 1;
+                if (cnt >= 3) {
+                    struct Pt { Vec2 p; bool on; };
+                    std::vector<Pt> raw;
+                    raw.reserve(cnt * 2);
+                    for (int k = 0; k < cnt; ++k) {
+                        int idx = start + k;
+                        float fx = static_cast<float>(xs[idx]);
+                        float fy = static_cast<float>(ys[idx]);
+                        Vec2 tp{m00 * fx + m01 * fy + tx, m10 * fx + m11 * fy + ty};
+                        raw.push_back({tp, (flags[idx] & 1) != 0});
+                    }
+                    // Expand implicit ON-curve midpoints between adjacent OFF-curve points
+                    std::vector<Pt> expanded;
+                    expanded.reserve(raw.size() * 2);
+                    for (size_t k = 0; k < raw.size(); ++k) {
+                        const Pt& cur = raw[k];
+                        const Pt& nxt = raw[(k + 1) % raw.size()];
+                        expanded.push_back(cur);
+                        if (!cur.on && !nxt.on) {
+                            expanded.push_back({{(cur.p.x + nxt.p.x) * 0.5f, (cur.p.y + nxt.p.y) * 0.5f}, true});
+                        }
+                    }
+                    // Rotate so expanded[0] is ON-curve
+                    size_t rot0 = 0;
+                    for (size_t k = 0; k < expanded.size(); ++k) {
+                        if (expanded[k].on) { rot0 = k; break; }
+                    }
+                    if (!expanded[rot0].on) {
+                        // All off-curve loop -> emit control midpoints first
+                        Vec2 mid0{(expanded.back().p.x + expanded[0].p.x) * 0.5f, (expanded.back().p.y + expanded[0].p.y) * 0.5f};
+                        expanded.insert(expanded.begin(), {mid0, true});
+                        rot0 = 0;
+                    }
+
+                    std::vector<Vec2> poly;
+                    size_t m = expanded.size();
+                    poly.push_back(expanded[rot0].p);
+                    size_t k = 1;
+                    while (k <= m) {
+                        const Pt& p_cur = expanded[(rot0 + k) % m];
+                        if (p_cur.on) {
+                            if (k < m) poly.push_back(p_cur.p);
+                            k += 1;
+                        } else {
+                            Vec2 p0 = poly.back();
+                            Vec2 ctrl = p_cur.p;
+                            Vec2 p2 = expanded[(rot0 + k + 1) % m].p;
+                            constexpr int STEPS = 5;
+                            for (int s = 1; s <= STEPS; ++s) {
+                                float t = static_cast<float>(s) / STEPS;
+                                float u = 1.0f - t;
+                                if (s < STEPS || (k + 1) < m) {
+                                    poly.push_back({
+                                        u * u * p0.x + 2.0f * u * t * ctrl.x + t * t * p2.x,
+                                        u * u * p0.y + 2.0f * u * t * ctrl.y + t * t * p2.y
+                                    });
+                                }
+                            }
+                            k += 2;
+                        }
+                    }
+                    if (poly.size() >= 3) out_loops.push_back(std::move(poly));
+                }
+                start = end + 1;
+            }
+        } else {
+            // Compound glyph
+            size_t p = go + 10u;
+            while (p + 4 <= ge) {
+                uint16_t flags = u16(p);
+                uint16_t sub_gid = u16(p + 2);
+                p += 4u;
+                float a1 = 0.0f, a2 = 0.0f;
+                if (flags & 1) {
+                    a1 = static_cast<float>(i16(p));
+                    a2 = static_cast<float>(i16(p + 2));
+                    p += 4u;
+                } else {
+                    a1 = static_cast<float>(static_cast<int8_t>(data[p]));
+                    a2 = static_cast<float>(static_cast<int8_t>(data[p + 1]));
+                    p += 2u;
+                }
+                float c00 = 1.0f, c01 = 0.0f, c10 = 0.0f, c11 = 1.0f;
+                if (flags & 8) {
+                    c00 = c11 = static_cast<float>(i16(p)) / 16384.0f;
+                    p += 2u;
+                } else if (flags & 64) {
+                    c00 = static_cast<float>(i16(p)) / 16384.0f;
+                    c11 = static_cast<float>(i16(p + 2)) / 16384.0f;
+                    p += 4u;
+                } else if (flags & 128) {
+                    c00 = static_cast<float>(i16(p)) / 16384.0f;
+                    c10 = static_cast<float>(i16(p + 2)) / 16384.0f;
+                    c01 = static_cast<float>(i16(p + 4)) / 16384.0f;
+                    c11 = static_cast<float>(i16(p + 6)) / 16384.0f;
+                    p += 8u;
+                }
+                float dx = (flags & 2) ? a1 : 0.0f;
+                float dy = (flags & 2) ? a2 : 0.0f;
+                extract_glyph_contours(
+                    sub_gid,
+                    m00 * c00 + m01 * c10, m00 * c01 + m01 * c11,
+                    m10 * c00 + m11 * c10, m10 * c01 + m11 * c11,
+                    m00 * dx + m01 * dy + tx, m10 * dx + m11 * dy + ty,
+                    out_loops, depth + 1
+                );
+                if (!(flags & 32)) break;
+            }
+        }
+    }
+};
+
+inline const TrueTypeFont& get_system_ttf() {
+    static TrueTypeFont font = []() {
+        TrueTypeFont f;
+        f.init_from_paths();
+        return f;
+    }();
+    return font;
+}
+
+inline bool point_in_poly_2d(const Vec2& p, const std::vector<Vec2>& poly) {
+    bool inside = false;
+    size_t n = poly.size();
+    for (size_t i = 0, j = n - 1; i < n; j = i++) {
+        float yi = poly[i].y, yj = poly[j].y;
+        if (((yi > p.y) != (yj > p.y)) &&
+            (p.x < (poly[j].x - poly[i].x) * (p.y - yi) / ((yj - yi) + 1e-12f) + poly[i].x)) {
+            inside = !inside;
+        }
+    }
+    return inside;
+}
+
+// Crisp bitmap-to-contour connected-quad extrusion fallback when system TTF font is unavailable
 inline const uint8_t* glyph_bits_5x7(char c) {
     c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
     static const uint8_t EMPTY[7] = {0,0,0,0,0,0,0};
@@ -316,17 +685,16 @@ inline void trace_glyph_contours(const uint8_t* rows, float cell_w, float cell_h
         return ((rows[y] >> (4 - x)) & 1) != 0;
     };
 
-    // Directed boundary half-edges on grid corners [0..5] x [0..7] keeping filled cell on LEFT (CCW outer)
     struct Edge { int x0, y0, x1, y1; bool used = false; };
     std::vector<Edge> edges;
     for (int y = 0; y < 7; ++y) {
-        int gy = 6 - y; // +Y up
+        int gy = 6 - y;
         for (int x = 0; x < 5; ++x) {
             if (!filled(x, y)) continue;
-            if (!filled(x, y + 1)) edges.push_back({x, gy, x + 1, gy});         // bottom edge -> right
-            if (!filled(x + 1, y)) edges.push_back({x + 1, gy, x + 1, gy + 1}); // right edge -> up
-            if (!filled(x, y - 1)) edges.push_back({x + 1, gy + 1, x, gy + 1}); // top edge -> left
-            if (!filled(x - 1, y)) edges.push_back({x, gy + 1, x, gy});         // left edge -> down
+            if (!filled(x, y + 1)) edges.push_back({x, gy, x + 1, gy});
+            if (!filled(x + 1, y)) edges.push_back({x + 1, gy, x + 1, gy + 1});
+            if (!filled(x, y - 1)) edges.push_back({x + 1, gy + 1, x, gy + 1});
+            if (!filled(x - 1, y)) edges.push_back({x, gy + 1, x, gy});
         }
     }
 
@@ -350,13 +718,12 @@ inline void trace_glyph_contours(const uint8_t* rows, float cell_w, float cell_h
 
             const auto& cands = start_map[key(nx, ny)];
             size_t next_e = SIZE_MAX;
-            // For checkerboard corners (e.g. 'X'), pick a right-turn (CW relative to filled corner) to separate components cleanly
             int best_score = -999;
             for (size_t ci : cands) {
                 if (edges[ci].used) continue;
                 int dx = edges[ci].x1 - edges[ci].x0;
                 int dy = edges[ci].y1 - edges[ci].y0;
-                int turn = prev_dx * dy - prev_dy * dx; // +1 = left, -1 = right, 0 = straight
+                int turn = prev_dx * dy - prev_dy * dx;
                 int dotv = prev_dx * dx + prev_dy * dy;
                 int score = (turn == 1) ? 3 : ((dotv == 1) ? 2 : 1);
                 if (score > best_score) { best_score = score; next_e = ci; }
@@ -368,7 +735,6 @@ inline void trace_glyph_contours(const uint8_t* rows, float cell_w, float cell_h
         }
 
         if (grid_loop.size() < 4) continue;
-        // Remove collinear points
         std::vector<Vec2> simp;
         size_t n = grid_loop.size();
         for (size_t k = 0; k < n; ++k) {
@@ -390,47 +756,106 @@ inline void trace_glyph_contours(const uint8_t* rows, float cell_w, float cell_h
 
 } // namespace text_svg_detail
 
-// 1. Crisp 3D Extruded & Beveled Text Mesh (watertight per-island solids, zero-self-intersection)
+// 1. Crisp 3D Extruded & Beveled Text Mesh (TrueType smooth Bezier font with bitmap fallback)
 inline Mesh make_text_3d(const std::string& str, float depth = 2.5f, float bevel = 0.25f) {
     if (str.empty()) return make_box(4, 4, depth);
-    float cell_w = 1.6f;
-    float cell_h = 1.6f;
-    float advance = 6.2f * cell_w;
-    float total_w = static_cast<float>(str.size()) * advance - 1.2f * cell_w;
-    float start_x = -total_w * 0.5f;
 
     std::vector<Mesh> parts;
-    for (size_t ci = 0; ci < str.size(); ++ci) {
-        const uint8_t* rows = text_svg_detail::glyph_bits_5x7(str[ci]);
-        std::vector<std::vector<Vec2>> outers, holes;
-        text_svg_detail::trace_glyph_contours(rows, cell_w, cell_h, start_x + ci * advance, outers, holes);
-        for (const auto& outer : outers) {
-            // Assign holes whose centroid lies strictly inside outer loop
-            std::vector<std::vector<Vec2>> my_holes;
-            Vec2 omin{1e9f, 1e9f}, omax{-1e9f, -1e9f};
-            for (const auto& p : outer) {
-                omin = {std::min(omin.x, p.x), std::min(omin.y, p.y)};
-                omax = {std::max(omax.x, p.x), std::max(omax.y, p.y)};
-            }
-            for (const auto& h : holes) {
-                Vec2 hc{0, 0};
-                for (const auto& p : h) { hc.x += p.x; hc.y += p.y; }
-                hc.x /= h.size(); hc.y /= h.size();
-                if (hc.x > omin.x && hc.x < omax.x && hc.y > omin.y && hc.y < omax.y) {
-                    my_holes.push_back(h);
+    const auto& ttf = text_svg_detail::get_system_ttf();
+    if (ttf.loaded) {
+        float scale = 14.5f / static_cast<float>(ttf.units_per_em);
+        float cursor_x = 0.0f;
+        for (unsigned char uc : str) {
+            uint16_t gid = ttf.codepoint_to_gid(static_cast<uint32_t>(uc));
+            std::vector<std::vector<Vec2>> loops;
+            ttf.extract_glyph_contours(gid, scale, 0.0f, 0.0f, scale, cursor_x, 0.0f, loops, 0);
+            cursor_x += ttf.glyph_advance(gid) * scale * 1.03f;
+
+            // Clean loops & group by point-in-polygon nesting depth (even=outer, odd=hole)
+            std::vector<std::vector<Vec2>> clean;
+            for (auto& lp : loops) {
+                std::vector<Vec2> c;
+                for (const auto& p : lp) {
+                    if (c.empty() || std::hypot(p.x - c.back().x, p.y - c.back().y) > 2e-3f) c.push_back(p);
+                }
+                if (c.size() > 1 && std::hypot(c.front().x - c.back().x, c.front().y - c.back().y) < 2e-3f) c.pop_back();
+                if (c.size() >= 3 && std::fabs(text_svg_detail::signed_area(c)) > 1e-4) {
+                    clean.push_back(std::move(c));
                 }
             }
-            Mesh pm = text_svg_detail::extrude_contours_z(outer, my_holes, depth, my_holes.empty() ? bevel : 0.0f);
-            if (!pm.tris.empty()) parts.push_back(std::move(pm));
+            if (clean.empty()) continue;
+
+            size_t nc = clean.size();
+            std::vector<int> parent(nc, -1);
+            std::vector<int> depth_lvl(nc, 0);
+            for (size_t i = 0; i < nc; ++i) {
+                double ai = std::fabs(text_svg_detail::signed_area(clean[i]));
+                double best_parent_area = 1e30;
+                for (size_t j = 0; j < nc; ++j) {
+                    if (i == j) continue;
+                    double aj = std::fabs(text_svg_detail::signed_area(clean[j]));
+                    if (aj <= ai) continue;
+                    if (text_svg_detail::point_in_poly_2d(clean[i][0], clean[j])) {
+                        depth_lvl[i]++;
+                        if (aj < best_parent_area) {
+                            best_parent_area = aj;
+                            parent[i] = static_cast<int>(j);
+                        }
+                    }
+                }
+            }
+
+            for (size_t i = 0; i < nc; ++i) {
+                if ((depth_lvl[i] & 1) != 0) continue; // only extrude outer islands
+                std::vector<std::vector<Vec2>> my_holes;
+                for (size_t j = 0; j < nc; ++j) {
+                    if ((depth_lvl[j] & 1) == 1 && parent[j] == static_cast<int>(i)) {
+                        my_holes.push_back(clean[j]);
+                    }
+                }
+                Mesh pm = text_svg_detail::extrude_contours_z(
+                    clean[i], my_holes, depth, my_holes.empty() ? bevel : 0.0f);
+                if (!pm.tris.empty()) parts.push_back(std::move(pm));
+            }
+        }
+    } else {
+        float cell_w = 1.6f;
+        float cell_h = 1.6f;
+        float advance = 6.2f * cell_w;
+        float total_w = static_cast<float>(str.size()) * advance - 1.2f * cell_w;
+        float start_x = -total_w * 0.5f;
+
+        for (size_t ci = 0; ci < str.size(); ++ci) {
+            const uint8_t* rows = text_svg_detail::glyph_bits_5x7(str[ci]);
+            std::vector<std::vector<Vec2>> outers, holes;
+            text_svg_detail::trace_glyph_contours(rows, cell_w, cell_h, start_x + ci * advance, outers, holes);
+            for (const auto& outer : outers) {
+                std::vector<std::vector<Vec2>> my_holes;
+                Vec2 omin{1e9f, 1e9f}, omax{-1e9f, -1e9f};
+                for (const auto& p : outer) {
+                    omin = {std::min(omin.x, p.x), std::min(omin.y, p.y)};
+                    omax = {std::max(omax.x, p.x), std::max(omax.y, p.y)};
+                }
+                for (const auto& h : holes) {
+                    Vec2 hc{0, 0};
+                    for (const auto& p : h) { hc.x += p.x; hc.y += p.y; }
+                    hc.x /= h.size(); hc.y /= h.size();
+                    if (hc.x > omin.x && hc.x < omax.x && hc.y > omin.y && hc.y < omax.y) {
+                        my_holes.push_back(h);
+                    }
+                }
+                Mesh pm = text_svg_detail::extrude_contours_z(outer, my_holes, depth, my_holes.empty() ? bevel : 0.0f);
+                if (!pm.tris.empty()) parts.push_back(std::move(pm));
+            }
         }
     }
 
     if (parts.empty()) return make_box(8, 8, std::max(0.5f, depth));
     Mesh out = merge_meshes(parts);
     out.name = "Text3D_" + str;
-    // Center vertically so base sits near y=0
     out.recompute_bounds_and_normals();
-    out.move(0.0f, -out.bounds.bmin.y, 0.0f);
+    float cx = 0.5f * (out.bounds.bmin.x + out.bounds.bmax.x);
+    out.move(-cx, -out.bounds.bmin.y, 0.0f);
     return out;
 }
 

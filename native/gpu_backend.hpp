@@ -24,6 +24,7 @@ struct ComputeDeviceInfo {
     std::string device_name = "Host Multi-Core CPU";
     int threads = 1;
     bool vulkan_driver_loaded = false;
+    bool vulkan_software_skipped = false;
     bool gpu_available = false;
 };
 
@@ -60,7 +61,7 @@ struct VkPhysicalDeviceProperties {
     uint32_t driverVersion;
     uint32_t vendorID;
     uint32_t deviceID;
-    uint32_t deviceType;
+    uint32_t deviceType; // 1=Integrated, 2=Discrete, 3=Virtual, 4=CPU
     char deviceName[256];
     uint8_t pipelineCacheUUID[16];
     uint8_t limits_and_sparse[560];
@@ -70,6 +71,22 @@ using PFN_vkCreateInstance = VkResult (*)(const VkInstanceCreateInfo*, const voi
 using PFN_vkDestroyInstance = void (*)(VkInstance, const void*);
 using PFN_vkEnumeratePhysicalDevices = VkResult (*)(VkInstance, uint32_t*, VkPhysicalDevice*);
 using PFN_vkGetPhysicalDeviceProperties = void (*)(VkPhysicalDevice, VkPhysicalDeviceProperties*);
+
+inline bool is_software_vulkan_device(uint32_t device_type, const char* name) {
+    if (device_type == 4u) return true; // VK_PHYSICAL_DEVICE_TYPE_CPU
+    if (!name || name[0] == '\0') return true;
+    std::string lower;
+    lower.reserve(64);
+    for (size_t i = 0; name[i] != '\0' && i < 255; ++i) {
+        char c = name[i];
+        lower.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : c);
+    }
+    return lower.find("llvmpipe") != std::string::npos ||
+           lower.find("lavapipe") != std::string::npos ||
+           lower.find("swiftshader") != std::string::npos ||
+           lower.find("softpipe") != std::string::npos ||
+           lower.find("software") != std::string::npos;
+}
 
 } // namespace gpu_detail
 
@@ -102,9 +119,9 @@ public:
             gpu_detail::VkApplicationInfo app{};
             app.sType = 0; // VK_STRUCTURE_TYPE_APPLICATION_INFO
             app.pApplicationName = "AXM-BLENDER";
-            app.applicationVersion = 6;
-            app.pEngineName = "AXM_HYPER";
-            app.engineVersion = 6;
+            app.applicationVersion = 7;
+            app.pEngineName = "AXM_HYPER_CINEMA";
+            app.engineVersion = 7;
             app.apiVersion = (1u << 22) | (2u << 12);
 
             gpu_detail::VkInstanceCreateInfo ci{};
@@ -117,14 +134,22 @@ public:
                 if (p_enum(inst, &dev_count, nullptr) == 0 && dev_count > 0) {
                     std::vector<gpu_detail::VkPhysicalDevice> devs(dev_count);
                     if (p_enum(inst, &dev_count, devs.data()) == 0 && !devs.empty()) {
-                        gpu_detail::VkPhysicalDeviceProperties props{};
-                        std::memset(&props, 0, sizeof(props));
-                        p_props(devs[0], &props);
-                        if (props.deviceName[0] != '\0') {
-                            info.gpu_available = true;
-                            info.type = ComputeBackendType::VulkanCompute;
-                            info.backend_name = "VulkanCompute+CPUHybrid";
-                            info.device_name = std::string(props.deviceName);
+                        for (uint32_t di = 0; di < dev_count; ++di) {
+                            gpu_detail::VkPhysicalDeviceProperties props{};
+                            std::memset(&props, 0, sizeof(props));
+                            p_props(devs[di], &props);
+                            if (gpu_detail::is_software_vulkan_device(props.deviceType, props.deviceName)) {
+                                info.vulkan_software_skipped = true;
+                                continue;
+                            }
+                            // Real hardware Vulkan GPU (Discrete=2 preferred over Integrated=1/Virtual=3)
+                            if (!info.gpu_available || props.deviceType == 2u) {
+                                info.gpu_available = true;
+                                info.type = ComputeBackendType::VulkanCompute;
+                                info.backend_name = "VulkanCompute+CPUHybrid";
+                                info.device_name = std::string(props.deviceName);
+                                if (props.deviceType == 2u) break;
+                            }
                         }
                     }
                 }

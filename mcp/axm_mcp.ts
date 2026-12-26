@@ -1,5 +1,5 @@
 /**
- * AXM-BLENDER v6.0 Model Context Protocol (MCP) Server (`mcp/axm_mcp.ts`)
+ * AXM-BLENDER v7.0 Model Context Protocol (MCP) Server (`mcp/axm_mcp.ts`)
  * Zero-fake-code server: every tool invokes the compiled native binary
  * (`./axm-blender-cli`) via child_process.execFile (shell: false) and returns
  * real computed geometry, physics/fluid/skeletal simulation events, topology reports, and verified files.
@@ -17,6 +17,7 @@ const ALLOWED_PRIMITIVES = new Set(['box', 'cube', 'cylinder', 'sphere', 'cone',
 const ALLOWED_FORMATS = new Set(['glb', 'stl', 'obj', 'kineta']);
 const ALLOWED_PRESETS = new Set(['youtube', 'shorts', 'square', 'hd', 'movie']);
 const ALLOWED_ENGINES = new Set(['hybrid', 'raster', 'pathtrace']);
+const ALLOWED_SKIES = new Set(['studio', 'sun', 'night']);
 const ALLOWED_OUTPUT_EXTS = new Set(['.png', '.glb', '.stl', '.obj', '.mtl', '.json', '.mp4']);
 const ALLOWED_IMPORT_EXTS = new Set(['.obj', '.stl', '.glb']);
 const ALLOWED_AUDIO_EXTS = new Set(['.wav', '.mp3', '.aac', '.m4a', '.ogg']);
@@ -196,27 +197,51 @@ function appendRenderOptionFlags(cliArgs: string[], args: Record<string, unknown
     cliArgs.push('--bloom', '0');
   }
   if (args.fxaa === false) cliArgs.push('--no-fxaa');
+  if (typeof args.sky === 'string' && args.sky.trim().length > 0) {
+    const sky = args.sky.trim().toLowerCase();
+    if (!ALLOWED_SKIES.has(sky)) {
+      throw new Error(`Unsupported sky "${sky}". Allowed: studio, sun, night`);
+    }
+    cliArgs.push('--sky', sky);
+  }
+  if (typeof args.frame_gen === 'number' && Number.isFinite(args.frame_gen)) {
+    cliArgs.push('--frame-gen', String(clampInt(args.frame_gen, 1, 1, 3)));
+  }
+  if (args.auto_frame === true) cliArgs.push('--auto-frame');
+  if (args.auto_sfx === true) cliArgs.push('--auto-sfx');
+  if (typeof args.chromatic_aberration === 'number' && Number.isFinite(args.chromatic_aberration)) {
+    cliArgs.push('--chromatic', String(clampFloat(args.chromatic_aberration, 0, 0, 3.0)));
+  }
+  if (typeof args.temperature === 'number' && Number.isFinite(args.temperature)) {
+    cliArgs.push('--temp', String(clampFloat(args.temperature, 0, -1.0, 1.0)));
+  }
+  if (typeof args.saturation === 'number' && Number.isFinite(args.saturation)) {
+    cliArgs.push('--saturation', String(clampFloat(args.saturation, 1.04, 0, 2.5)));
+  }
+  if (typeof args.contrast === 'number' && Number.isFinite(args.contrast)) {
+    cliArgs.push('--contrast', String(clampFloat(args.contrast, 1.0, 0.4, 2.0)));
+  }
 }
 
 export const MCP_TOOLS = [
   { name: 'axm_build_model', description: 'Build a watertight procedural primitive via axm-blender-cli and return real bounds and topology.' },
-  { name: 'axm_pipe_model', description: 'Evaluate a Forma-style declarative Pipe DSL expression with bevel, shell, extrude, revolve, sweep, subdivide, text, extrude_svg, sdf_smooth_union, sdf_smooth_sub, displace_noise, mirror, fracture, subsurface, auto_uv, import, and booleans.' },
+  { name: 'axm_pipe_model', description: 'Evaluate a Forma-style declarative Pipe DSL expression with bevel, shell, extrude, revolve, sweep, subdivide, TrueType 3D text, extrude_svg, sdf_smooth_union, sdf_smooth_sub, displace_noise, mirror, fracture, subsurface, auto_uv, import, and booleans.' },
   { name: 'axm_check_topology', description: 'Run real half-edge / edge-hash manifold, watertight, winding, and Euler characteristic validation.' },
   { name: 'axm_render_preview', description: 'Render a real 2x2 CPU path-traced studio preview PNG (Front, Side, Top, Isometric).' },
   { name: 'axm_render_thumbnail', description: 'Render a real 2D+3D hybrid thumbnail PNG for youtube, shorts, square, hd, or movie presets.' },
-  { name: 'axm_export_model', description: 'Export real verified binary GLB (glTF 2.0), binary STL, Wavefront OBJ+MTL, or KINETA v1.0 JSON for a DSL mesh or full scene.' },
-  { name: 'axm_render_video', description: 'Render a real orbiting H.264 yuv420p MP4 video via native engine (hybrid/raster/pathtrace) and ffmpeg.' },
-  { name: 'axm_render_scene', description: 'Load a multi-object .axmscene JSON graph with instancing, skeletal LBS, fluid fire/smoke, DoF, volumetric god-rays, and hybrid/raster/pathtrace rendering.' },
+  { name: 'axm_export_model', description: 'Export real verified binary GLB (glTF 2.0 with UVs), binary STL, Wavefront OBJ+MTL, or KINETA v1.0 JSON for a DSL mesh or full scene.' },
+  { name: 'axm_render_video', description: 'Render a real orbiting H.264 yuv420p MP4 video via native v7.0 engine (raster/hybrid/pathtrace) and pipelined ffmpeg.' },
+  { name: 'axm_render_scene', description: 'Load a multi-object .axmscene JSON graph with instancing, skeletal LBS, fluid fire/smoke, Nishita physical sky, triplanar textures, DoF, volumetric god-rays, and raster/hybrid/pathtrace rendering.' },
   { name: 'axm_render_animated_scene', description: 'Evaluate a hierarchical keyframe/IK/skeletal-animated multi-object scene, run collision checks, export GLB/STL/OBJ/KINETA, and render an H.264 MP4 video.' },
-  { name: 'axm_simulate_physics', description: 'Run deterministic headless rigid-body dynamics, Voronoi shatter, PBD cloth simulation, 3D voxel fluid fire/smoke, and particle VFX; bake animation tracks and return exact impact timestamps.' },
+  { name: 'axm_simulate_physics', description: 'Run deterministic headless rigid-body dynamics (>=10 swept substeps), Voronoi shatter, PBD cloth simulation, 3D voxel fluid fire/smoke, and particle VFX; bake animation tracks and return exact impact timestamps.' },
   { name: 'axm_import_model', description: 'Import real .obj, binary/ASCII .stl, or .glb meshes into the native engine, optionally pipe through CSG/CAD ops, validate watertight topology, and export.' },
-  { name: 'axm_render_cinema_video', description: 'Render a full cinema-grade H.264 MP4 (up to 1080p60 movie preset, 2x CAS upscale, bloom, 2.39:1 cinema bars) with physics, Voronoi shatter, PBD cloth, fluid, particles, 2-bone IK, DoF, and optional audio track.' },
+  { name: 'axm_render_cinema_video', description: 'Render a full cinema-grade H.264 MP4 (up to 1080p60 movie preset, 2x CAS upscale, optical-flow frame-gen, Dual-Kawase bloom, 2.39:1 cinema bars, auto-sfx WAV synthesis) with physics, shatter, cloth, fluid, particles, IK, and DoF.' },
   { name: 'axm_run_script', description: 'Execute an AXM-LANG (.axm) procedural 3D script via axm-blender-cli (--axm-script) to generate geometry or scenes, verify topology, render PNG, or export verified 3D files.' },
 ];
 
 export function registerAxmMcpServer(app: express.Express) {
   app.get('/api/mcp/tools', (_req, res) => {
-    res.json({ success: true, version: '6.0', engine: 'axm-blender-cli', tools: MCP_TOOLS });
+    res.json({ success: true, version: '7.0', engine: 'axm-blender-cli', tools: MCP_TOOLS });
   });
 
   app.get('/api/outputs/:filename', (req, res) => {
@@ -360,7 +385,7 @@ export function registerAxmMcpServer(app: express.Express) {
         const outPath = safeOutputPath(args.output, `thumbnail_${presetRaw}.png`, '.png');
         const title = sanitizeText(args.title, 'AXM-BLENDER 3D', 48);
         const subtitle = sanitizeText(args.subtitle, 'ZERO-GPU STUDIO ENGINE', 64);
-        const badge = sanitizeText(args.badge, 'V6.0', 16);
+        const badge = sanitizeText(args.badge, 'V7.0', 16);
         const samples = clampInt(args.samples, 6, 1, 24);
         const cliArgs = [
           ...buildSourceArgs(args),
@@ -551,7 +576,7 @@ export function registerAxmMcpServer(app: express.Express) {
             });
           } else {
             // axm_render_animated_scene or axm_render_cinema_video
-            const outMp4 = safeOutputPath(args.output, tool === 'axm_render_cinema_video' ? 'cinema_v6.mp4' : 'scene_anim.mp4', '.mp4');
+            const outMp4 = safeOutputPath(args.output, tool === 'axm_render_cinema_video' ? 'cinema_v7.mp4' : 'scene_anim.mp4', '.mp4');
             const eventsOut = safeOutputPath(args.events_output, 'cinema_events.json', '.json');
             const isMovie = typeof args.preset === 'string' && args.preset.trim().toLowerCase() === 'movie';
             const width = clampInt(args.width, isMovie ? 1920 : 640, 128, 1920);
@@ -639,5 +664,5 @@ export function registerAxmMcpServer(app: express.Express) {
     }
   });
 
-  console.log('[AXM MCP Server] Registered 13 real v6.0 native tools backed by ./axm-blender-cli.');
+  console.log('[AXM MCP Server] Registered 13 real v7.0 native tools backed by ./axm-blender-cli.');
 }

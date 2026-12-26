@@ -12,10 +12,16 @@ constexpr double PI = 3.14159265358979323846;
 
 struct Vec2 {
     float x = 0.0f, y = 0.0f;
+    Vec2 operator+(const Vec2& b) const { return {x + b.x, y + b.y}; }
+    Vec2 operator-(const Vec2& b) const { return {x - b.x, y - b.y}; }
+    Vec2 operator*(float s) const { return {x * s, y * s}; }
 };
 
 struct Vec4 {
     float x = 0.0f, y = 0.0f, z = 0.0f, w = 1.0f;
+    Vec4 operator+(const Vec4& b) const { return {x + b.x, y + b.y, z + b.z, w + b.w}; }
+    Vec4 operator-(const Vec4& b) const { return {x - b.x, y - b.y, z - b.z, w - b.w}; }
+    Vec4 operator*(float s) const { return {x * s, y * s, z * s, w * s}; }
 };
 
 struct Vec3 {
@@ -53,6 +59,7 @@ inline Vec3 vmin(const Vec3& a, const Vec3& b) {
 inline Vec3 vmax(const Vec3& a, const Vec3& b) {
     return {std::max(a.x, b.x), std::max(a.y, b.y), std::max(a.z, b.z)};
 }
+inline float lerp(float a, float b, float t) { return a + (b - a) * t; }
 inline Vec3 lerp(const Vec3& a, const Vec3& b, float t) { return a + (b - a) * t; }
 inline Vec3 reflect(const Vec3& v, const Vec3& n) { return v - n * (2.0f * dot(v, n)); }
 inline bool is_finite(const Vec3& v) {
@@ -126,10 +133,13 @@ struct AABB {
     }
     Vec3 extent() const { return bmax - bmin; }
     Vec3 center() const { return (bmin + bmax) * 0.5f; }
-    float surface_area() const {
+    float half_area() const {
         Vec3 e = extent();
         if (e.x < 0 || e.y < 0 || e.z < 0) return 0.0f;
-        return 2.0f * (e.x * e.y + e.y * e.z + e.z * e.x);
+        return e.x * e.y + e.y * e.z + e.z * e.x;
+    }
+    float surface_area() const {
+        return 2.0f * half_area();
     }
     int longest_axis() const {
         Vec3 e = extent();
@@ -137,28 +147,40 @@ struct AABB {
         if (e.y >= e.z) return 1;
         return 2;
     }
-    bool hit(const Ray& r, float tmin, float tmax) const {
-        for (int i = 0; i < 3; ++i) {
-            float t0 = (bmin[i] - r.origin[i]) * r.inv_dir[i];
-            float t1 = (bmax[i] - r.origin[i]) * r.inv_dir[i];
-            if (t0 > t1) std::swap(t0, t1);
-            tmin = t0 > tmin ? t0 : tmin;
-            tmax = t1 < tmax ? t1 : tmax;
-            if (tmax < tmin) return false;
-        }
-        return true;
+    inline bool hit(const Ray& r, float tmin, float tmax) const {
+        float tx0 = (bmin.x - r.origin.x) * r.inv_dir.x;
+        float tx1 = (bmax.x - r.origin.x) * r.inv_dir.x;
+        tmin = std::max(tmin, std::min(tx0, tx1));
+        tmax = std::min(tmax, std::max(tx0, tx1));
+
+        float ty0 = (bmin.y - r.origin.y) * r.inv_dir.y;
+        float ty1 = (bmax.y - r.origin.y) * r.inv_dir.y;
+        tmin = std::max(tmin, std::min(ty0, ty1));
+        tmax = std::min(tmax, std::max(ty0, ty1));
+
+        float tz0 = (bmin.z - r.origin.z) * r.inv_dir.z;
+        float tz1 = (bmax.z - r.origin.z) * r.inv_dir.z;
+        tmin = std::max(tmin, std::min(tz0, tz1));
+        tmax = std::min(tmax, std::max(tz0, tz1));
+        return tmax >= tmin;
     }
-    bool hit_dist(const Ray& r, float tmin, float tmax, float& out_t) const {
-        for (int i = 0; i < 3; ++i) {
-            float t0 = (bmin[i] - r.origin[i]) * r.inv_dir[i];
-            float t1 = (bmax[i] - r.origin[i]) * r.inv_dir[i];
-            if (t0 > t1) std::swap(t0, t1);
-            tmin = t0 > tmin ? t0 : tmin;
-            tmax = t1 < tmax ? t1 : tmax;
-            if (tmax < tmin) return false;
-        }
+    inline bool hit_dist(const Ray& r, float tmin, float tmax, float& out_t) const {
+        float tx0 = (bmin.x - r.origin.x) * r.inv_dir.x;
+        float tx1 = (bmax.x - r.origin.x) * r.inv_dir.x;
+        tmin = std::max(tmin, std::min(tx0, tx1));
+        tmax = std::min(tmax, std::max(tx0, tx1));
+
+        float ty0 = (bmin.y - r.origin.y) * r.inv_dir.y;
+        float ty1 = (bmax.y - r.origin.y) * r.inv_dir.y;
+        tmin = std::max(tmin, std::min(ty0, ty1));
+        tmax = std::min(tmax, std::max(ty0, ty1));
+
+        float tz0 = (bmin.z - r.origin.z) * r.inv_dir.z;
+        float tz1 = (bmax.z - r.origin.z) * r.inv_dir.z;
+        tmin = std::max(tmin, std::min(tz0, tz1));
+        tmax = std::min(tmax, std::max(tz0, tz1));
         out_t = tmin;
-        return true;
+        return tmax >= tmin;
     }
 };
 
