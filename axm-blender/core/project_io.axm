@@ -1,5 +1,5 @@
-// AXM-BLENDER Native Project Format I/O (`core/project_io.axm`)
-// Strict AXM v4.1 syntax: let, let mut, fn name(...) -> ret, struct, @fast, require.
+# AXM-BLENDER Native Project Format I/O (`core/project_io.axm`)
+# Strict AXM v4.1 syntax: let, let mut, fn name(...) -> ret, struct, @fast, require.
 
 @fast
 fn project_save(path: str) -> i32 {

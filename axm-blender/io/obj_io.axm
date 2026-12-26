@@ -1,23 +1,46 @@
-# AXM-BLENDER Wavefront OBJ I/O (`io/obj_io.axm`)
-# Strict AXM v4.1 syntax: let, let mut, fn name(...) -> ret, struct, @fast, require.
+# AXM-BLENDER Wavefront OBJ + MTL Exporter (io/obj_io.axm)
+# Serializes real v, vn, vt, and f records from the indexed Mesh.
 
 @fast
 fn obj_export_to_string(m: Mesh) -> str {
-    let mut out_text = "# AXM-BLENDER Exported OBJ\n";
+    let mut out_text = "# AXM-BLENDER Exported OBJ\nmtllib model.mtl\nusemtl axm_mat\n";
+
     let mut i = 0;
     while i < m.vert_count {
         let idx = i * 3;
         let x = m.verts_xyz[idx];
         let y = m.verts_xyz[idx + 1];
         let z = m.verts_xyz[idx + 2];
+        out_text = out_text + "v " + str(x) + " " + str(y) + " " + str(z) + "\n";
         i = i + 1;
     }
+
+    let mut n = 0;
+    while n < m.vert_count {
+        let nidx = n * 3;
+        let nx = m.normals_xyz[nidx];
+        let ny = m.normals_xyz[nidx + 1];
+        let nz = m.normals_xyz[nidx + 2];
+        out_text = out_text + "vn " + str(nx) + " " + str(ny) + " " + str(nz) + "\n";
+        n = n + 1;
+    }
+
+    let mut uv = 0;
+    while uv < m.vert_count {
+        let uidx = uv * 2;
+        out_text = out_text + "vt " + str(m.uvs[uidx]) + " " + str(m.uvs[uidx + 1]) + "\n";
+        uv = uv + 1;
+    }
+
     let mut t = 0;
     while t < m.tri_count {
         let tidx = t * 3;
         let i0 = m.tri_indices[tidx] + 1;
         let i1 = m.tri_indices[tidx + 1] + 1;
         let i2 = m.tri_indices[tidx + 2] + 1;
+        out_text = out_text + "f " + str(i0) + "/" + str(i0) + "/" + str(i0)
+            + " " + str(i1) + "/" + str(i1) + "/" + str(i1)
+            + " " + str(i2) + "/" + str(i2) + "/" + str(i2) + "\n";
         t = t + 1;
     }
     return out_text;

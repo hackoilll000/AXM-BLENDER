@@ -1,5 +1,5 @@
-// AXM-BLENDER Principled BSDF & Procedural Textures (`render/material.axm`)
-// Strict AXM v4.1 syntax: let, let mut, fn name(...) -> ret, struct, @fast, require.
+# AXM-BLENDER Principled BSDF & Procedural Textures (`render/material.axm`)
+# Strict AXM v4.1 syntax: let, let mut, fn name(...) -> ret, struct, @fast, require.
 
 struct PrincipledBSDF {
     base_color: Vec3,
@@ -16,15 +16,15 @@ struct PrincipledBSDF {
 @fast
 fn bsdf_default() -> PrincipledBSDF {
     return PrincipledBSDF {
-        base_color: Vec3 { x: 0.8f32, y: 0.8f32, z: 0.8f32 },
-        metallic: 0.0f32,
-        roughness: 0.3f32,
-        specular: 0.5f32,
-        ior: 1.45f32,
-        transmission: 0.0f32,
-        clearcoat: 0.0f32,
-        emission_color: Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 },
-        emission_strength: 0.0f32
+        base_color: Vec3 { x: 0.8, y: 0.8, z: 0.8 },
+        metallic: 0.0,
+        roughness: 0.3,
+        specular: 0.5,
+        ior: 1.45,
+        transmission: 0.0,
+        clearcoat: 0.0,
+        emission_color: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        emission_strength: 0.0
     };
 }
 
@@ -33,35 +33,35 @@ fn tex_checker(p: Vec3, scale: f32) -> f32 {
     let cx = p.x * scale;
     let cy = p.y * scale;
     let cz = p.z * scale;
-    let fx = cx - (cx as i32) as f32;
-    let fy = cy - (cy as i32) as f32;
-    let fz = cz - (cz as i32) as f32;
-    let sum = (fx > 0.5f32 ? 1 : 0) ^ (fy > 0.5f32 ? 1 : 0) ^ (fz > 0.5f32 ? 1 : 0);
-    return sum == 1 ? 1.0f32 : 0.0f32;
+    let fx = cx - (cx);
+    let fy = cy - (cy);
+    let fz = cz - (cz);
+    let sum = (fx > 0.5 ? 1 : 0) ^ (fy > 0.5 ? 1 : 0) ^ (fz > 0.5 ? 1 : 0);
+    return sum == 1 ? 1.0 : 0.0;
 }
 
 @fast
 fn tex_noise_fbm(p: Vec3, scale: f32) -> f32 {
     let scaled = v3_scale(p, scale);
     let n = sin(scaled.x) * cos(scaled.y) * sin(scaled.z);
-    return (n + 1.0f32) * 0.5f32;
+    return (n + 1.0) * 0.5;
 }
 
 @fast
 fn tex_voronoi(p: Vec3, scale: f32) -> f32 {
     let scaled = v3_scale(p, scale);
-    let fx = scaled.x - (scaled.x as i32) as f32;
-    let fy = scaled.y - (scaled.y as i32) as f32;
-    let fz = scaled.z - (scaled.z as i32) as f32;
-    let dist = pow(fx * fx + fy * fy + fz * fz, 0.5f32);
-    if dist > 1.0f32 { return 1.0f32; }
+    let fx = scaled.x - (scaled.x);
+    let fy = scaled.y - (scaled.y);
+    let fz = scaled.z - (scaled.z);
+    let dist = pow(fx * fx + fy * fy + fz * fz, 0.5);
+    if dist > 1.0 { return 1.0; }
     return dist;
 }
 
 @fast
 fn tex_gradient(p: Vec3) -> f32 {
-    let mut h = p.y * 0.5f32 + 0.5f32;
-    if h < 0.0f32 { h = 0.0f32; }
-    if h > 1.0f32 { h = 1.0f32; }
+    let mut h = p.y * 0.5 + 0.5;
+    if h < 0.0 { h = 0.0; }
+    if h > 1.0 { h = 1.0; }
     return h;
 }

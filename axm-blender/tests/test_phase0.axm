@@ -1,29 +1,29 @@
-// Phase 0 Verification Test Program
-// Tests sin/cos trig builtins, fs_write_u8, and math operations.
+# Phase 0 Verification Test Program
+# Tests sin/cos trig builtins, fs_write_u8, and math operations.
 
 fn main() -> i32 {
     io.print("[Phase 0] Starting test: 256x256 Gradient PPM Image Generation...");
     let width: i32 = 256;
     let height: i32 = 256;
-    let size: i64 = (width * height * 3) as i64;
+    let size: i64 = (width * height * 3);
     let mut buf: [u8] = alloc_u8(size);
 
-    let mut idx: i64 = 0i64;
+    let mut idx: i64 = 0;
     let mut y: i32 = 0;
     while y < height {
         let mut x: i32 = 0;
         while x < width {
-            let fx: f32 = (x as f32) / 255.0f32;
-            let fy: f32 = (y as f32) / 255.0f32;
-            let r_f: f32 = sin(fx * 3.14159f32) * 255.0f32;
-            let g_f: f32 = cos(fy * 3.14159f32) * 255.0f32;
-            let b_f: f32 = sin((fx + fy) * 1.57079f32) * 255.0f32;
+            let fx: f32 = (x) / 255.0;
+            let fy: f32 = (y) / 255.0;
+            let r_f: f32 = sin(fx * 3.14159) * 255.0;
+            let g_f: f32 = cos(fy * 3.14159) * 255.0;
+            let b_f: f32 = sin((fx + fy) * 1.57079) * 255.0;
 
-            buf[idx] = r_f as u8;
-            buf[idx + 1i64] = g_f as u8;
-            buf[idx + 2i64] = b_f as u8;
+            buf[idx] = r_f;
+            buf[idx + 1] = g_f;
+            buf[idx + 2] = b_f;
 
-            idx = idx + 3i64;
+            idx = idx + 3;
             x = x + 1;
         }
         y = y + 1;

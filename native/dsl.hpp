@@ -1,0 +1,314 @@
+#ifndef AXM_DSL_HPP
+#define AXM_DSL_HPP
+
+#include "geometry.hpp"
+#include <string>
+#include <vector>
+#include <cctype>
+#include <stdexcept>
+#include <cstdlib>
+
+namespace axm {
+
+enum class TokType {
+    IDENT, NUMBER, LPAREN, RPAREN, COMMA, PIPE_GT, END
+};
+
+struct Token {
+    TokType type;
+    std::string text;
+    double num = 0.0;
+};
+
+class PipeParser {
+public:
+    explicit PipeParser(const std::string& src) { tokenize(src); }
+
+    Mesh parse_pipeline() {
+        Mesh current = parse_primary();
+        while (peek().type == TokType::PIPE_GT) {
+            advance(); // consume |>
+            current = apply_pipe_op(std::move(current));
+        }
+        return current;
+    }
+
+private:
+    std::vector<Token> toks;
+    size_t pos = 0;
+
+    const Token& peek() const {
+        static Token end_tok{TokType::END, "", 0.0};
+        return pos < toks.size() ? toks[pos] : end_tok;
+    }
+    const Token& advance() {
+        const Token& t = peek();
+        if (pos < toks.size()) pos++;
+        return t;
+    }
+    void expect(TokType tt, const char* msg) {
+        if (peek().type != tt) throw std::runtime_error(std::string("DSL syntax error: ") + msg + " near '" + peek().text + "'");
+        advance();
+    }
+
+    void tokenize(const std::string& src) {
+        size_t i = 0;
+        while (i < src.size()) {
+            char c = src[i];
+            if (std::isspace(static_cast<unsigned char>(c))) { i++; continue; }
+            if (c == '#') {
+                while (i < src.size() && src[i] != '\n') i++;
+                continue;
+            }
+            if (c == '/' && i + 1 < src.size() && src[i + 1] == '/') {
+                while (i < src.size() && src[i] != '\n') i++;
+                continue;
+            }
+            if (c == '|' && i + 1 < src.size() && src[i + 1] == '>') {
+                toks.push_back({TokType::PIPE_GT, "|>", 0.0}); i += 2; continue;
+            }
+            if (c == '(') { toks.push_back({TokType::LPAREN, "(", 0.0}); i++; continue; }
+            if (c == ')') { toks.push_back({TokType::RPAREN, ")", 0.0}); i++; continue; }
+            if (c == ',') { toks.push_back({TokType::COMMA, ",", 0.0}); i++; continue; }
+            if ((c == '+' || c == '-') && i + 1 < src.size() &&
+                (std::isalpha(static_cast<unsigned char>(src[i + 1])))) {
+                // Signed face selectors like +x, -y, +z
+                size_t start = i++;
+                while (i < src.size() && (std::isalnum(static_cast<unsigned char>(src[i])) || src[i] == '_')) i++;
+                toks.push_back({TokType::IDENT, src.substr(start, i - start), 0.0});
+                continue;
+            }
+            if (std::isdigit(static_cast<unsigned char>(c)) ||
+                ((c == '-' || c == '+') && i + 1 < src.size() &&
+                 (std::isdigit(static_cast<unsigned char>(src[i + 1])) || src[i + 1] == '.'))) {
+                size_t start = i++;
+                while (i < src.size() && (std::isdigit(static_cast<unsigned char>(src[i])) || src[i] == '.' || src[i] == 'e' || src[i] == 'E')) i++;
+                std::string s = src.substr(start, i - start);
+                toks.push_back({TokType::NUMBER, s, std::strtod(s.c_str(), nullptr)});
+                continue;
+            }
+            if (std::isalpha(static_cast<unsigned char>(c)) || c == '_') {
+                size_t start = i++;
+                while (i < src.size() && (std::isalnum(static_cast<unsigned char>(src[i])) || src[i] == '_')) i++;
+                toks.push_back({TokType::IDENT, src.substr(start, i - start), 0.0});
+                continue;
+            }
+            throw std::runtime_error(std::string("DSL unexpected character: ") + c);
+        }
+    }
+
+    float parse_num() {
+        const Token& t = peek();
+        if (t.type != TokType::NUMBER) throw std::runtime_error("DSL expected number, got '" + t.text + "'");
+        advance();
+        return static_cast<float>(t.num);
+    }
+
+    std::string parse_selector_arg() {
+        const Token& t = peek();
+        if (t.type != TokType::IDENT) throw std::runtime_error("DSL expected selector identifier");
+        std::string head = advance().text;
+        if (peek().type == TokType::LPAREN) {
+            advance();
+            std::string val = advance().text;
+            expect(TokType::RPAREN, "expected ')' after selector value");
+            return val;
+        }
+        return head;
+    }
+
+    int parse_edge_mask(const std::string& s) {
+        if (s == "top") return 1;
+        if (s == "bottom") return 2;
+        if (s == "vertical") return 4;
+        return 7; // sharp / all
+    }
+
+    Mesh parse_primary() {
+        if (peek().type == TokType::LPAREN) {
+            advance();
+            Mesh m = parse_pipeline();
+            expect(TokType::RPAREN, "expected ')'");
+            return m;
+        }
+        if (peek().type != TokType::IDENT) {
+            throw std::runtime_error("DSL expected primitive name, got '" + peek().text + "'");
+        }
+        std::string name = advance().text;
+        expect(TokType::LPAREN, "expected '(' after primitive");
+
+        std::vector<float> nums;
+        while (peek().type != TokType::RPAREN && peek().type != TokType::END) {
+            nums.push_back(parse_num());
+            if (peek().type == TokType::COMMA) advance();
+            else break;
+        }
+        expect(TokType::RPAREN, "expected ')'");
+
+        if (name == "box") {
+            float w = nums.size() > 0 ? nums[0] : 20.0f;
+            float h = nums.size() > 1 ? nums[1] : w;
+            float d = nums.size() > 2 ? nums[2] : w;
+            return make_box(w, h, d);
+        }
+        if (name == "cylinder") {
+            float r = nums.size() > 0 ? nums[0] : 5.0f;
+            float h = nums.size() > 1 ? nums[1] : 20.0f;
+            int segs = nums.size() > 2 ? static_cast<int>(nums[2]) : 32;
+            return make_cylinder(r, h, segs);
+        }
+        if (name == "sphere") {
+            float r = nums.size() > 0 ? nums[0] : 10.0f;
+            int segs = nums.size() > 1 ? static_cast<int>(nums[1]) : 28;
+            int rings = nums.size() > 2 ? static_cast<int>(nums[2]) : std::max(8, segs / 2);
+            return make_sphere(r, segs, rings);
+        }
+        if (name == "cone") {
+            float r1 = nums.size() > 0 ? nums[0] : 8.0f;
+            float r2 = nums.size() > 1 ? nums[1] : 0.0f;
+            float h = nums.size() > 2 ? nums[2] : 16.0f;
+            int segs = nums.size() > 3 ? static_cast<int>(nums[3]) : 32;
+            return make_cone(r1, r2, h, segs);
+        }
+        if (name == "torus") {
+            float R = nums.size() > 0 ? nums[0] : 12.0f;
+            float r = nums.size() > 1 ? nums[1] : 4.0f;
+            int maj = nums.size() > 2 ? static_cast<int>(nums[2]) : 32;
+            int min_s = nums.size() > 3 ? static_cast<int>(nums[3]) : 16;
+            return make_torus(R, r, maj, min_s);
+        }
+        throw std::runtime_error("Unknown primitive: " + name);
+    }
+
+    Mesh apply_pipe_op(Mesh m) {
+        if (peek().type != TokType::IDENT) {
+            throw std::runtime_error("DSL expected pipe operation name");
+        }
+        std::string op = advance().text;
+        expect(TokType::LPAREN, "expected '(' after pipe op");
+
+        if (op == "bevel") {
+            float r = parse_num();
+            int segs = 3;
+            int mask = 7;
+            if (peek().type == TokType::COMMA) {
+                advance();
+                segs = static_cast<int>(parse_num());
+            }
+            if (peek().type == TokType::COMMA) {
+                advance();
+                mask = parse_edge_mask(parse_selector_arg());
+            }
+            expect(TokType::RPAREN, "expected ')' after bevel");
+            return apply_bevel(m, r, segs, mask);
+        }
+        if (op == "shell") {
+            float thickness = parse_num();
+            std::string face = "top";
+            if (peek().type == TokType::COMMA) {
+                advance();
+                face = parse_selector_arg();
+            }
+            expect(TokType::RPAREN, "expected ')' after shell");
+            return apply_shell(m, thickness, face);
+        }
+        if (op == "cut") {
+            Mesh other = parse_pipeline();
+            expect(TokType::RPAREN, "expected ')' after cut");
+            return csg_subtract(m, other);
+        }
+        if (op == "union") {
+            Mesh other = parse_pipeline();
+            expect(TokType::RPAREN, "expected ')' after union");
+            return csg_union(m, other);
+        }
+        if (op == "intersect") {
+            Mesh other = parse_pipeline();
+            expect(TokType::RPAREN, "expected ')' after intersect");
+            return csg_intersect(m, other);
+        }
+        if (op == "move") {
+            float x = parse_num();
+            expect(TokType::COMMA, "expected ',' in move");
+            float y = parse_num();
+            expect(TokType::COMMA, "expected ',' in move");
+            float z = parse_num();
+            expect(TokType::RPAREN, "expected ')' after move");
+            m.move(x, y, z);
+            return m;
+        }
+        if (op == "rotate") {
+            float rx = parse_num();
+            expect(TokType::COMMA, "expected ',' in rotate");
+            float ry = parse_num();
+            expect(TokType::COMMA, "expected ',' in rotate");
+            float rz = parse_num();
+            expect(TokType::RPAREN, "expected ')' after rotate");
+            m.rotate(rx, ry, rz);
+            return m;
+        }
+        if (op == "scale") {
+            float sx = parse_num();
+            float sy = sx, sz = sx;
+            if (peek().type == TokType::COMMA) {
+                advance(); sy = parse_num();
+                if (peek().type == TokType::COMMA) { advance(); sz = parse_num(); }
+            }
+            expect(TokType::RPAREN, "expected ')' after scale");
+            m.scale(sx, sy, sz);
+            return m;
+        }
+        if (op == "array_linear") {
+            int n = static_cast<int>(parse_num());
+            expect(TokType::COMMA, "expected ',' in array_linear");
+            float dx = parse_num();
+            expect(TokType::COMMA, "expected ',' in array_linear");
+            float dy = parse_num();
+            expect(TokType::COMMA, "expected ',' in array_linear");
+            float dz = parse_num();
+            expect(TokType::RPAREN, "expected ')' after array_linear");
+            return apply_array_linear(m, n, dx, dy, dz);
+        }
+        if (op == "array_radial") {
+            int n = static_cast<int>(parse_num());
+            std::string axis = "y";
+            if (peek().type == TokType::COMMA) {
+                advance();
+                axis = advance().text;
+            }
+            expect(TokType::RPAREN, "expected ')' after array_radial");
+            return apply_array_radial(m, n, axis);
+        }
+        if (op == "ground") {
+            expect(TokType::RPAREN, "expected ')' after ground");
+            m.ground();
+            return m;
+        }
+        if (op == "material") {
+            std::vector<float> v;
+            while (peek().type != TokType::RPAREN && peek().type != TokType::END) {
+                v.push_back(parse_num());
+                if (peek().type == TokType::COMMA) advance();
+                else break;
+            }
+            expect(TokType::RPAREN, "expected ')' after material");
+            if (v.size() >= 3) m.mat.albedo = {v[0], v[1], v[2]};
+            if (v.size() >= 4) m.mat.metallic = v[3];
+            if (v.size() >= 5) m.mat.roughness = v[4];
+            if (v.size() >= 6) m.mat.clearcoat = v[5];
+            if (v.size() >= 7) m.mat.transmission = v[6];
+            if (v.size() >= 8) m.mat.ior = v[7];
+            return m;
+        }
+        throw std::runtime_error("Unknown pipe operation: " + op);
+    }
+};
+
+inline Mesh eval_pipe_dsl(const std::string& src) {
+    PipeParser parser(src);
+    return parser.parse_pipeline();
+}
+
+} // namespace axm
+
+#endif

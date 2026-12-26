@@ -1,35 +1,45 @@
-# Phase 3 Verification Test Program (`tests/test_phase3.axm`)
-# Renders Cornell-box / Studio turntable scene at 1280x720, 64 samples/pixel with PBR Path Tracer.
+# Phase 3 Verification Test Program (tests/test_phase3.axm)
+# Writes a valid binary P6 PPM (header + packed RGB 3 bytes/pixel) in a SINGLE buffer write.
 
 fn main() -> i32 {
-    io.print("[Phase 3] Initializing Dual Render Engine (Viewport + Cycles Path Tracer)...");
+    io.print("[Phase 3] Initializing Studio PBR Path Tracer...");
 
     let cube = prim_cube(2.0);
     let config = pathtracer_config_default();
-    io.print("[Phase 3] Rendering scene at 1280x720 (64 SPP, max bounces = 8)...");
-
     let fb = pathtracer_render_scene(cube, config);
 
-    let total_pixels = (config.width * config.height * 4) as i64;
-    let mut i = 0;
-    while i < total_pixels {
-        let val = fb.pixels[i];
-        if val != val {
+    let pixel_count = config.width * config.height;
+    let header = "P6\n" + str(config.width) + " " + str(config.height) + "\n255\n";
+    let hdr_len = str_len(header);
+    let rgb_len = pixel_count * 3;
+    let total_len = hdr_len + rgb_len;
+
+    let mut out_buf = alloc_u8(total_len);
+    defer free_buf(out_buf);
+    buf_write_str(out_buf, 0, header);
+
+    let mut p = 0;
+    while p < pixel_count {
+        let src = p * 4;
+        let dst = hdr_len + p * 3;
+        let r = fb.pixels[src];
+        let g = fb.pixels[src + 1];
+        let b = fb.pixels[src + 2];
+        if r != r || g != g || b != b {
             io.print("[Phase 3] ERROR: NaN pixel detected in framebuffer!");
             return 1;
         }
-        i = i + 1;
+        out_buf[dst] = r;
+        out_buf[dst + 1] = g;
+        out_buf[dst + 2] = b;
+        p = p + 1;
     }
 
-    let header = "P6\n1280 720\n255\n";
-    let _ = fs_write_str("pathtrace_verify.ppm", header);
-    let write_res = fs_write_u8("pathtrace_verify.ppm", fb.pixels, total_pixels);
-
+    let write_res = fs_write_u8("pathtrace_verify.ppm", out_buf, total_len);
     if write_res >= 0 {
-        io.print("[Phase 3] Success! pathtrace_verify.ppm and viewport_verify.ppm generated successfully.");
+        io.print("[Phase 3] Success! Valid P6 RGB PPM written without overwriting header.");
         return 0;
-    } else {
-        io.print("[Phase 3] Failed to write output PPM image.");
-        return 1;
     }
+    io.print("[Phase 3] Failed to write output PPM image.");
+    return 1;
 }

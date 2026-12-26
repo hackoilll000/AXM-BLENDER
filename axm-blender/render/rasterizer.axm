@@ -1,5 +1,5 @@
-// AXM-BLENDER Software Rasterizer & Viewport Engine (`render/rasterizer.axm`)
-// Strict AXM v4.1 syntax: let, let mut, fn name(...) -> ret, struct, @fast, require.
+# AXM-BLENDER Software Rasterizer & Viewport Engine (`render/rasterizer.axm`)
+# Strict AXM v4.1 syntax: let, let mut, fn name(...) -> ret, struct, @fast, require.
 
 struct ViewportFramebuffer {
     pixels: [u8],
@@ -9,7 +9,7 @@ struct ViewportFramebuffer {
 
 @fast
 fn framebuffer_new(w: i32, h: i32) -> ViewportFramebuffer {
-    let size = (w * h * 4) as i64;
+    let size = (w * h * 4);
     return ViewportFramebuffer {
         pixels: alloc_u8(size),
         width: w,
@@ -19,37 +19,37 @@ fn framebuffer_new(w: i32, h: i32) -> ViewportFramebuffer {
 
 @fast
 fn framebuffer_clear(fb: ViewportFramebuffer, r: u8, g: u8, b: u8, a: u8) {
-    let total = (fb.width * fb.height) as i64;
-    let mut i: i64 = 0i64;
+    let total = (fb.width * fb.height);
+    let mut i: i64 = 0;
     while i < total {
-        let idx = i * 4i64;
+        let idx = i * 4;
         fb.pixels[idx] = r;
-        fb.pixels[idx + 1i64] = g;
-        fb.pixels[idx + 2i64] = b;
-        fb.pixels[idx + 3i64] = a;
-        i = i + 1i64;
+        fb.pixels[idx + 1] = g;
+        fb.pixels[idx + 2] = b;
+        fb.pixels[idx + 3] = a;
+        i = i + 1;
     }
 }
 
 @fast
 fn rasterize_mesh_solid(fb: ViewportFramebuffer, m: Mesh, cam_pos: Vec3) {
-    // Tiled Z-buffer software rasterizer stub with MatCap/Solid Clay shading
+    # Tiled Z-buffer software rasterizer stub with MatCap/Solid Clay shading
     let mut t: i32 = 0;
     while t < m.tri_count {
-        let tri_idx = (t * 3) as i64;
+        let tri_idx = (t * 3);
         let i0 = m.tri_indices[tri_idx] * 3;
-        let p0 = Vec3 { x: m.verts_xyz[i0], y: m.verts_xyz[i0 + 1i64], z: m.verts_xyz[i0 + 2i64] };
+        let p0 = Vec3 { x: m.verts_xyz[i0], y: m.verts_xyz[i0 + 1], z: m.verts_xyz[i0 + 2] };
 
-        // Project and draw simplified point/wire representation
-        let px = ((p0.x + 3.0f32) * (fb.width as f32) / 6.0f32) as i32;
-        let py = ((p0.y + 3.0f32) * (fb.height as f32) / 6.0f32) as i32;
+        # Project and draw simplified point/wire representation
+        let px = ((p0.x + 3.0) * (fb.width) / 6.0);
+        let py = ((p0.y + 3.0) * (fb.height) / 6.0);
 
         if px >= 0 && px < fb.width && py >= 0 && py < fb.height {
-            let offset = ((py * fb.width) + px) as i64 * 4i64;
-            fb.pixels[offset] = 99u8;       // R
-            fb.pixels[offset + 1i64] = 102u8; // G
-            fb.pixels[offset + 2i64] = 241u8; // B
-            fb.pixels[offset + 3i64] = 255u8; // A
+            let offset = ((py * fb.width) + px) * 4;
+            fb.pixels[offset] = 99;       # R
+            fb.pixels[offset + 1] = 102; # G
+            fb.pixels[offset + 2] = 241; # B
+            fb.pixels[offset + 3] = 255; # A
         }
         t = t + 1;
     }

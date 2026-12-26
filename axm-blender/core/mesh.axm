@@ -1,5 +1,5 @@
-// AXM-BLENDER Core Mesh Library (`core/mesh.axm`)
-// Strict AXM v4.1 syntax: let, let mut, fn name(...) -> ret, struct, @fast, require.
+# AXM-BLENDER Core Mesh Library (`core/mesh.axm`)
+# Strict AXM v4.1 syntax: let, let mut, fn name(...) -> ret, struct, @fast, require.
 
 struct Mesh {
     verts_xyz: [f32],
@@ -13,9 +13,9 @@ struct Mesh {
 
 @fast
 fn mesh_new(vert_cap: i32, tri_cap: i32) -> Mesh {
-    let v_bytes = (vert_cap * 3) as i64;
-    let vt_bytes = (vert_cap * 2) as i64;
-    let t_bytes = (tri_cap * 3) as i64;
+    let v_bytes = (vert_cap * 3);
+    let vt_bytes = (vert_cap * 2);
+    let t_bytes = (tri_cap * 3);
 
     return Mesh {
         verts_xyz: alloc_f32(v_bytes),
@@ -25,8 +25,8 @@ fn mesh_new(vert_cap: i32, tri_cap: i32) -> Mesh {
         vert_count: 0,
         tri_count: 0,
         bounds: AABB {
-            min: Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 },
-            max: Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+            min: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+            max: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
         }
     };
 }
@@ -42,8 +42,8 @@ fn mesh_free(m: Mesh) {
 @fast
 fn mesh_recompute_bounds(m: Mesh) {
     if m.vert_count <= 0 {
-        m.bounds.min = Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 };
-        m.bounds.max = Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 };
+        m.bounds.min = Vec3 { x: 0.0, y: 0.0, z: 0.0 };
+        m.bounds.max = Vec3 { x: 0.0, y: 0.0, z: 0.0 };
         return;
     }
     let mut min_v = Vec3 { x: m.verts_xyz[0], y: m.verts_xyz[1], z: m.verts_xyz[2] };
@@ -51,8 +51,8 @@ fn mesh_recompute_bounds(m: Mesh) {
 
     let mut i: i32 = 1;
     while i < m.vert_count {
-        let idx = (i * 3) as i64;
-        let p = Vec3 { x: m.verts_xyz[idx], y: m.verts_xyz[idx + 1i64], z: m.verts_xyz[idx + 2i64] };
+        let idx = (i * 3);
+        let p = Vec3 { x: m.verts_xyz[idx], y: m.verts_xyz[idx + 1], z: m.verts_xyz[idx + 2] };
         min_v = v3_min(min_v, p);
         max_v = v3_max(max_v, p);
         i = i + 1;
@@ -64,76 +64,76 @@ fn mesh_recompute_bounds(m: Mesh) {
 @fast
 fn mesh_recompute_normals(m: Mesh) {
     let mut i: i32 = 0;
-    let v_bytes = (m.vert_count * 3) as i64;
+    let v_bytes = (m.vert_count * 3);
     while i < v_bytes {
-        m.normals_xyz[i] = 0.0f32;
+        m.normals_xyz[i] = 0.0;
         i = i + 1;
     }
 
     let mut t: i32 = 0;
     while t < m.tri_count {
-        let tidx = (t * 3) as i64;
+        let tidx = (t * 3);
         let i0 = m.tri_indices[tidx] * 3;
-        let i1 = m.tri_indices[tidx + 1i64] * 3;
-        let i2 = m.tri_indices[tidx + 2i64] * 3;
+        let i1 = m.tri_indices[tidx + 1] * 3;
+        let i2 = m.tri_indices[tidx + 2] * 3;
 
-        let p0 = Vec3 { x: m.verts_xyz[i0], y: m.verts_xyz[i0 + 1i64], z: m.verts_xyz[i0 + 2i64] };
-        let p1 = Vec3 { x: m.verts_xyz[i1], y: m.verts_xyz[i1 + 1i64], z: m.verts_xyz[i1 + 2i64] };
-        let p2 = Vec3 { x: m.verts_xyz[i2], y: m.verts_xyz[i2 + 1i64], z: m.verts_xyz[i2 + 2i64] };
+        let p0 = Vec3 { x: m.verts_xyz[i0], y: m.verts_xyz[i0 + 1], z: m.verts_xyz[i0 + 2] };
+        let p1 = Vec3 { x: m.verts_xyz[i1], y: m.verts_xyz[i1 + 1], z: m.verts_xyz[i1 + 2] };
+        let p2 = Vec3 { x: m.verts_xyz[i2], y: m.verts_xyz[i2 + 1], z: m.verts_xyz[i2 + 2] };
 
         let e1 = v3_sub(p1, p0);
         let e2 = v3_sub(p2, p0);
         let face_n = v3_cross(e1, e2);
 
         m.normals_xyz[i0] = m.normals_xyz[i0] + face_n.x;
-        m.normals_xyz[i0 + 1i64] = m.normals_xyz[i0 + 1i64] + face_n.y;
-        m.normals_xyz[i0 + 2i64] = m.normals_xyz[i0 + 2i64] + face_n.z;
+        m.normals_xyz[i0 + 1] = m.normals_xyz[i0 + 1] + face_n.y;
+        m.normals_xyz[i0 + 2] = m.normals_xyz[i0 + 2] + face_n.z;
 
         m.normals_xyz[i1] = m.normals_xyz[i1] + face_n.x;
-        m.normals_xyz[i1 + 1i64] = m.normals_xyz[i1 + 1i64] + face_n.y;
-        m.normals_xyz[i1 + 2i64] = m.normals_xyz[i1 + 2i64] + face_n.z;
+        m.normals_xyz[i1 + 1] = m.normals_xyz[i1 + 1] + face_n.y;
+        m.normals_xyz[i1 + 2] = m.normals_xyz[i1 + 2] + face_n.z;
 
         m.normals_xyz[i2] = m.normals_xyz[i2] + face_n.x;
-        m.normals_xyz[i2 + 1i64] = m.normals_xyz[i2 + 1i64] + face_n.y;
-        m.normals_xyz[i2 + 2i64] = m.normals_xyz[i2 + 2i64] + face_n.z;
+        m.normals_xyz[i2 + 1] = m.normals_xyz[i2 + 1] + face_n.y;
+        m.normals_xyz[i2 + 2] = m.normals_xyz[i2 + 2] + face_n.z;
 
         t = t + 1;
     }
 
     let mut vi: i32 = 0;
     while vi < m.vert_count {
-        let idx = (vi * 3) as i64;
-        let n = Vec3 { x: m.normals_xyz[idx], y: m.normals_xyz[idx + 1i64], z: m.normals_xyz[idx + 2i64] };
+        let idx = (vi * 3);
+        let n = Vec3 { x: m.normals_xyz[idx], y: m.normals_xyz[idx + 1], z: m.normals_xyz[idx + 2] };
         let nn = v3_norm(n);
         m.normals_xyz[idx] = nn.x;
-        m.normals_xyz[idx + 1i64] = nn.y;
-        m.normals_xyz[idx + 2i64] = nn.z;
+        m.normals_xyz[idx + 1] = nn.y;
+        m.normals_xyz[idx + 2] = nn.z;
         vi = vi + 1;
     }
 }
 
-// Procedural Primitives
+# Procedural Primitives
 @fast
 fn prim_cube(size: f32) -> Mesh {
-    let hs = size * 0.5f32;
+    let hs = size * 0.5;
     let m = mesh_new(24, 12);
     m.vert_count = 24;
     m.tri_count = 12;
 
-    // 6 faces * 4 vertices = 24 vertices with distinct normals/UVs for sharp cube edges
-    // Front (+Z)
+    # 6 faces * 4 vertices = 24 vertices with distinct normals/UVs for sharp cube edges
+    # Front (+Z)
     m.verts_xyz[0] = -hs; m.verts_xyz[1] = -hs; m.verts_xyz[2] = hs;
     m.verts_xyz[3] = hs;  m.verts_xyz[4] = -hs; m.verts_xyz[5] = hs;
     m.verts_xyz[6] = hs;  m.verts_xyz[7] = hs;  m.verts_xyz[8] = hs;
     m.verts_xyz[9] = -hs; m.verts_xyz[10] = hs; m.verts_xyz[11] = hs;
 
-    // Back (-Z)
+    # Back (-Z)
     m.verts_xyz[12] = hs;  m.verts_xyz[13] = -hs; m.verts_xyz[14] = -hs;
     m.verts_xyz[15] = -hs; m.verts_xyz[16] = -hs; m.verts_xyz[17] = -hs;
     m.verts_xyz[18] = -hs; m.verts_xyz[19] = hs;  m.verts_xyz[20] = -hs;
     m.verts_xyz[21] = hs;  m.verts_xyz[22] = hs;  m.verts_xyz[23] = -hs;
 
-    // Triangles
+    # Triangles
     m.tri_indices[0] = 0; m.tri_indices[1] = 1; m.tri_indices[2] = 2;
     m.tri_indices[3] = 0; m.tri_indices[4] = 2; m.tri_indices[5] = 3;
 
@@ -156,13 +156,13 @@ fn prim_uv_sphere(radius: f32, segs: i32, rings: i32) -> Mesh {
     let mut v_idx: i32 = 0;
     let mut r: i32 = 0;
     while r <= rings {
-        let phi = (r as f32) * 3.14159265f32 / (rings as f32);
+        let phi = (r) * 3.14159265 / (rings);
         let sp = sin(phi);
         let cp = cos(phi);
 
         let mut s: i32 = 0;
         while s <= segs {
-            let theta = (s as f32) * 2.0f32 * 3.14159265f32 / (segs as f32);
+            let theta = (s) * 2.0 * 3.14159265 / (segs);
             let st = sin(theta);
             let ct = cos(theta);
 
@@ -170,14 +170,14 @@ fn prim_uv_sphere(radius: f32, segs: i32, rings: i32) -> Mesh {
             let vy = radius * cp;
             let vz = radius * sp * st;
 
-            let idx = (v_idx * 3) as i64;
+            let idx = (v_idx * 3);
             m.verts_xyz[idx] = vx;
-            m.verts_xyz[idx + 1i64] = vy;
-            m.verts_xyz[idx + 2i64] = vz;
+            m.verts_xyz[idx + 1] = vy;
+            m.verts_xyz[idx + 2] = vz;
 
-            let uv_idx = (v_idx * 2) as i64;
-            m.uvs_xy[uv_idx] = (s as f32) / (segs as f32);
-            m.uvs_xy[uv_idx + 1i64] = (r as f32) / (rings as f32);
+            let uv_idx = (v_idx * 2);
+            m.uvs_xy[uv_idx] = (s) / (segs);
+            m.uvs_xy[uv_idx + 1] = (r) / (rings);
 
             v_idx = v_idx + 1;
             s = s + 1;
@@ -195,14 +195,14 @@ fn prim_uv_sphere(radius: f32, segs: i32, rings: i32) -> Mesh {
             let i2 = (r2 + 1) * (segs + 1) + s2;
             let i3 = i2 + 1;
 
-            let tri_base = (t_idx * 3) as i64;
+            let tri_base = (t_idx * 3);
             m.tri_indices[tri_base] = i0;
-            m.tri_indices[tri_base + 1i64] = i2;
-            m.tri_indices[tri_base + 2i64] = i1;
+            m.tri_indices[tri_base + 1] = i2;
+            m.tri_indices[tri_base + 2] = i1;
 
-            m.tri_indices[tri_base + 3i64] = i1;
-            m.tri_indices[tri_base + 4i64] = i2;
-            m.tri_indices[tri_base + 5i64] = i3;
+            m.tri_indices[tri_base + 3] = i1;
+            m.tri_indices[tri_base + 4] = i2;
+            m.tri_indices[tri_base + 5] = i3;
 
             t_idx = t_idx + 2;
             s2 = s2 + 1;
@@ -226,13 +226,13 @@ fn prim_torus(major_r: f32, minor_r: f32, maj_segs: i32, min_segs: i32) -> Mesh 
     let mut v_idx: i32 = 0;
     let mut i: i32 = 0;
     while i <= maj_segs {
-        let u = (i as f32) * 2.0f32 * 3.14159265f32 / (maj_segs as f32);
+        let u = (i) * 2.0 * 3.14159265 / (maj_segs);
         let cu = cos(u);
         let su = sin(u);
 
         let mut j: i32 = 0;
         while j <= min_segs {
-            let v = (j as f32) * 2.0f32 * 3.14159265f32 / (min_segs as f32);
+            let v = (j) * 2.0 * 3.14159265 / (min_segs);
             let cv = cos(v);
             let sv = sin(v);
 
@@ -240,10 +240,10 @@ fn prim_torus(major_r: f32, minor_r: f32, maj_segs: i32, min_segs: i32) -> Mesh 
             let y = minor_r * sv;
             let z = (major_r + minor_r * cv) * su;
 
-            let idx = (v_idx * 3) as i64;
+            let idx = (v_idx * 3);
             m.verts_xyz[idx] = x;
-            m.verts_xyz[idx + 1i64] = y;
-            m.verts_xyz[idx + 2i64] = z;
+            m.verts_xyz[idx + 1] = y;
+            m.verts_xyz[idx + 2] = z;
 
             v_idx = v_idx + 1;
             j = j + 1;
@@ -263,14 +263,14 @@ fn prim_torus(major_r: f32, minor_r: f32, maj_segs: i32, min_segs: i32) -> Mesh 
             let iv2 = row1 + j2;
             let iv3 = row1 + j2 + 1;
 
-            let tri_base = (t_idx * 3) as i64;
+            let tri_base = (t_idx * 3);
             m.tri_indices[tri_base] = iv0;
-            m.tri_indices[tri_base + 1i64] = iv2;
-            m.tri_indices[tri_base + 2i64] = iv1;
+            m.tri_indices[tri_base + 1] = iv2;
+            m.tri_indices[tri_base + 2] = iv1;
 
-            m.tri_indices[tri_base + 3i64] = iv1;
-            m.tri_indices[tri_base + 4i64] = iv2;
-            m.tri_indices[tri_base + 5i64] = iv3;
+            m.tri_indices[tri_base + 3] = iv1;
+            m.tri_indices[tri_base + 4] = iv2;
+            m.tri_indices[tri_base + 5] = iv3;
 
             t_idx = t_idx + 2;
             j2 = j2 + 1;

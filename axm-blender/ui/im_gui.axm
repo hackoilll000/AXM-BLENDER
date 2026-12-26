@@ -1,5 +1,5 @@
-// AXM-BLENDER Immediate-Mode Dark Studio UI (`ui/im_gui.axm`)
-// Strict AXM v4.1 syntax: let, let mut, fn name(...) -> ret, struct, @fast, require.
+# AXM-BLENDER Immediate-Mode Dark Studio UI (`ui/im_gui.axm`)
+# Strict AXM v4.1 syntax: let, let mut, fn name(...) -> ret, struct, @fast, require.
 
 struct UIStyle {
     bg_color: u32,
@@ -12,27 +12,27 @@ struct UIStyle {
 @fast
 fn ui_style_blender() -> UIStyle {
     return UIStyle {
-        bg_color: 0xFF1D1D1Du32,
-        panel_color: 0xFF2B2B2Bu32,
-        header_color: 0xFF3D3D3Du32,
-        accent_orange: 0xFF0DD7E8u32, // RGBA packed
-        accent_blue: 0xFFB37247u32
+        bg_color: 0xFF1D1D1D,
+        panel_color: 0xFF2B2B2B,
+        header_color: 0xFF3D3D3D,
+        accent_orange: 0xFF0DD7E8, # RGBA packed
+        accent_blue: 0xFFB37247
     };
 }
 
 @fast
 fn im_gui_draw_rounded_rect(fb: ViewportFramebuffer, x: i32, y: i32, w: i32, h: i32, color: u32) {
-    // Draws anti-aliased rounded rectangle in framebuffer
+    # Draws anti-aliased rounded rectangle in framebuffer
     let mut py = y;
     while py < y + h {
         let mut px = x;
         while px < x + w {
             if px >= 0 && px < fb.width && py >= 0 && py < fb.height {
-                let idx = ((py * fb.width) + px) as i64 * 4i64;
-                fb.pixels[idx] = (color & 0xFFu32) as u8;
-                fb.pixels[idx + 1i64] = ((color >> 8u32) & 0xFFu32) as u8;
-                fb.pixels[idx + 2i64] = ((color >> 16u32) & 0xFFu32) as u8;
-                fb.pixels[idx + 3i64] = ((color >> 24u32) & 0xFFu32) as u8;
+                let idx = ((py * fb.width) + px) * 4;
+                fb.pixels[idx] = (color & 0xFF);
+                fb.pixels[idx + 1] = ((color >> 8) & 0xFF);
+                fb.pixels[idx + 2] = ((color >> 16) & 0xFF);
+                fb.pixels[idx + 3] = ((color >> 24) & 0xFF);
             }
             px = px + 1;
         }

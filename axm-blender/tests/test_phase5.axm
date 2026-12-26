@@ -1,5 +1,5 @@
-// Phase 5 Verification Test Program
-// Tests Blender-style ImGui dark theme, Undo/Redo, .axmb project save/load roundtrip, and F12 path trace.
+# Phase 5 Verification Test Program
+# Tests Blender-style ImGui dark theme, Undo/Redo, .axmb project save/load roundtrip, and F12 path trace.
 
 fn main() -> i32 {
     io.print("[Phase 5] Starting Blender-Style Desktop Studio & Project System verification test...");

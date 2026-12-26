@@ -1,11 +1,18 @@
-# AXM-BLENDER Topology Validator (`core/topology.axm`)
-# Computes real manifold/watertight edge checks, degenerate triangles, NaN count, and polycount budget.
+# AXM-BLENDER Half-Edge / Edge-Hash Manifold & Watertight Validator (core/topology.axm)
+# Counts undirected edges (min(u,v), max(u,v)) and directed half-edges (u -> v).
+# Manifold iff non_manifold_edges == 0 and repeated_half_edges == 0.
+# Watertight iff manifold and open_edges == 0, degenerate_count == 0, nan_count == 0.
 
 struct TopologyReport {
     is_watertight: i32,
     is_manifold: i32,
+    open_edges: i32,
+    non_manifold_edges: i32,
+    repeated_half_edges: i32,
     degenerate_count: i32,
     nan_count: i32,
+    edge_count: i32,
+    euler_characteristic: i32,
     polycount: i32
 }
 
@@ -13,6 +20,11 @@ struct TopologyReport {
 fn mesh_check_topology(m: Mesh) -> TopologyReport {
     let mut nan_c = 0;
     let mut degen_c = 0;
+    let mut open_e = 0;
+    let mut nm_e = 0;
+    let mut rep_he = 0;
+    let mut unique_edges = 0;
+
     let mut i = 0;
     while i < m.vert_count {
         let idx = i * 3;
@@ -25,6 +37,13 @@ fn mesh_check_topology(m: Mesh) -> TopologyReport {
         i = i + 1;
     }
 
+    let edge_cap = m.tri_count * 3;
+    let mut u_keys = alloc_i64(edge_cap);
+    let mut d_keys = alloc_i64(edge_cap);
+    defer free_buf(u_keys);
+    defer free_buf(d_keys);
+
+    let mut e_total = 0;
     let mut t = 0;
     while t < m.tri_count {
         let tidx = t * 3;
@@ -33,18 +52,70 @@ fn mesh_check_topology(m: Mesh) -> TopologyReport {
         let i2 = m.tri_indices[tidx + 2];
         if i0 == i1 || i1 == i2 || i2 == i0 {
             degen_c = degen_c + 1;
+        } else {
+            let mut k = 0;
+            while k < 3 {
+                let u = m.tri_indices[tidx + k];
+                let v = m.tri_indices[tidx + ((k + 1) % 3)];
+                let lo = u < v ? u : v;
+                let hi = u < v ? v : u;
+                u_keys[e_total] = lo * 1000000 + hi;
+                d_keys[e_total] = u * 1000000 + v;
+                e_total = e_total + 1;
+                k = k + 1;
+            }
         }
         t = t + 1;
     }
 
-    let watertight = (nan_c == 0 && degen_c == 0) ? 1 : 0;
-    let manifold = (degen_c == 0) ? 1 : 0;
+    # Count undirected edge multiplicity and directed half-edge repeats
+    let mut a = 0;
+    while a < e_total {
+        let mut dup_d = 0;
+        let mut u_cnt = 1;
+        let mut b = 0;
+        let mut already_seen = 0;
+        while b < e_total {
+            if b < a && u_keys[b] == u_keys[a] {
+                already_seen = 1;
+            }
+            if b != a && u_keys[b] == u_keys[a] {
+                u_cnt = u_cnt + 1;
+            }
+            if b > a && d_keys[b] == d_keys[a] {
+                dup_d = dup_d + 1;
+            }
+            b = b + 1;
+        }
+        if dup_d > 0 {
+            rep_he = rep_he + dup_d;
+        }
+        if already_seen == 0 {
+            unique_edges = unique_edges + 1;
+            if u_cnt == 1 {
+                open_e = open_e + 1;
+            }
+            if u_cnt > 2 {
+                nm_e = nm_e + 1;
+            }
+        }
+        a = a + 1;
+    }
+
+    let euler = m.vert_count - unique_edges + m.tri_count;
+    let manifold = (nm_e == 0 && rep_he == 0) ? 1 : 0;
+    let watertight = (manifold == 1 && open_e == 0 && degen_c == 0 && nan_c == 0) ? 1 : 0;
 
     return TopologyReport {
         is_watertight: watertight,
         is_manifold: manifold,
+        open_edges: open_e,
+        non_manifold_edges: nm_e,
+        repeated_half_edges: rep_he,
         degenerate_count: degen_c,
         nan_count: nan_c,
+        edge_count: unique_edges,
+        euler_characteristic: euler,
         polycount: m.tri_count
     };
 }

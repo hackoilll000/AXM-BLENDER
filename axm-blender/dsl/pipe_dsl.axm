@@ -1,0 +1,32 @@
+# AXM-BLENDER Forma-Style Declarative Pipe DSL (dsl/pipe_dsl.axm)
+# Concise 4-line parametric CAD pipe syntax with semantic selectors:
+#   Primitives: box(w,h,d), cylinder(r,h,segs), sphere(r,segs), cone(r1,r2,h), torus(R,r)
+#   Selectors:  edges(top|bottom|vertical|sharp|all), faces(top|bottom|+x|-x|+y|-y|+z|-z)
+#   Operators:  |> bevel, shell, cut, union, intersect, move, rotate, scale,
+#                  array_linear, array_radial, ground, material
+# Executed natively by ./axm-blender-cli --pipe "<expr>".
+
+struct PipeOp {
+    op_kind: str,
+    selector: str,
+    p0: f32,
+    p1: f32,
+    p2: f32,
+    p3: f32
+}
+
+@fast
+fn pipe_parse_selector(expr: str) -> str {
+    if expr == "top" || expr == "bottom" || expr == "vertical" || expr == "sharp" || expr == "all" {
+        return expr;
+    }
+    if expr == "+x" || expr == "-x" || expr == "+y" || expr == "-y" || expr == "+z" || expr == "-z" {
+        return expr;
+    }
+    return "all";
+}
+
+@fast
+fn pipe_example_enclosure() -> str {
+    return "box(40,20,30) |> bevel(2,3,edges(all)) |> shell(2,faces(top)) |> cut(cylinder(5,25,32) |> move(0,10,0))";
+}

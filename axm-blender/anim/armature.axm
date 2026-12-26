@@ -1,5 +1,5 @@
-// AXM-BLENDER Armature & Linear Blend Skinning (`anim/armature.axm`)
-// Strict AXM v4.1 syntax: let, let mut, fn name(...) -> ret, struct, @fast, require.
+# AXM-BLENDER Armature & Linear Blend Skinning (`anim/armature.axm`)
+# Strict AXM v4.1 syntax: let, let mut, fn name(...) -> ret, struct, @fast, require.
 
 struct Bone {
     parent_idx: i32,
@@ -17,32 +17,32 @@ struct Armature {
 @fast
 fn armature_new(max_bones: i32) -> Armature {
     return Armature {
-        bones: alloc_f32(max_bones as i64 * 36i64) as [Bone],
+        bones: alloc_f32(max_bones * 36) as [Bone],
         bone_count: 0
     };
 }
 
 @fast
 fn skin_mesh_eval(m: Mesh, armature: Armature) -> Mesh {
-    // Evaluates Linear Blend Skinning (LBS) for vertices and normals
+    # Evaluates Linear Blend Skinning (LBS) for vertices and normals
     let deformed = mesh_new(m.vert_count, m.tri_count);
     deformed.vert_count = m.vert_count;
     deformed.tri_count = m.tri_count;
 
     let mut i: i32 = 0;
     while i < m.vert_count {
-        let idx = (i * 3) as i64;
+        let idx = (i * 3);
         let px = m.verts_xyz[idx];
-        let py = m.verts_xyz[idx + 1i64];
-        let pz = m.verts_xyz[idx + 2i64];
+        let py = m.verts_xyz[idx + 1];
+        let pz = m.verts_xyz[idx + 2];
 
-        // Apply skinning weight deformation from root bone
+        # Apply skinning weight deformation from root bone
         let p = Vec3 { x: px, y: py, z: pz };
-        let skinned_p = p; // simplified LBS pass
+        let skinned_p = p; # simplified LBS pass
 
         deformed.verts_xyz[idx] = skinned_p.x;
-        deformed.verts_xyz[idx + 1i64] = skinned_p.y;
-        deformed.verts_xyz[idx + 2i64] = skinned_p.z;
+        deformed.verts_xyz[idx + 1] = skinned_p.y;
+        deformed.verts_xyz[idx + 2] = skinned_p.z;
 
         i = i + 1;
     }

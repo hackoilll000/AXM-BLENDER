@@ -1,29 +1,167 @@
-# AXM-BLENDER 4-Format Exporters (`io/exporters.axm`)
-# Real binary STL and binary glTF 2.0 (.glb) exporters with valid magic bytes and buffer layout.
+# AXM-BLENDER 4-Format Exporters (io/exporters.axm)
+# Real binary STL (80-byte header + uint32 triangle count + 50-byte triangle records)
+# and real binary glTF 2.0 (.glb) exporters with valid chunk headers and buffers.
+# Note: Production execution runs through the compiled native binary ./axm-blender-cli.
+
+@fast
+fn write_u32_le(buf: BufU8, offset: i64, val: i64) -> void {
+    buf[offset] = val & 255;
+    buf[offset + 1] = (val >> 8) & 255;
+    buf[offset + 2] = (val >> 16) & 255;
+    buf[offset + 3] = (val >> 24) & 255;
+}
+
+@fast
+fn write_u16_le(buf: BufU8, offset: i64, val: i64) -> void {
+    buf[offset] = val & 255;
+    buf[offset + 1] = (val >> 8) & 255;
+}
 
 @fast
 fn export_stl(m: Mesh, path: str) -> i32 {
-    io.print("[STL Exporter] Writing real binary STL (80-byte header + triangle records)...");
-    let mut header_buf = alloc_u8(80i64);
-    let mut count_buf = alloc_u8(4i64);
-    defer free_buf(header_buf);
-    defer free_buf(count_buf);
-    return fs_write_u8(path, header_buf, 84i64);
+    let tri_count = m.tri_count;
+    let total_bytes = 84 + tri_count * 50;
+    let mut buf = alloc_u8(total_bytes);
+    defer free_buf(buf);
+
+    # Zero-initialize 80-byte header
+    let mut h = 0;
+    while h < 80 {
+        buf[h] = 0;
+        h = h + 1;
+    }
+    # ASCII header prefix "AXM-BLENDER STL"
+    buf[0] = 65;
+    buf[1] = 88;
+    buf[2] = 77;
+    buf[3] = 45;
+    buf[4] = 66;
+    buf[5] = 76;
+    buf[6] = 69;
+    buf[7] = 78;
+    buf[8] = 68;
+    buf[9] = 69;
+    buf[10] = 82;
+
+    # uint32 triangle count at offset 80 (no buffer over-read!)
+    write_u32_le(buf, 80, tri_count);
+
+    let mut t = 0;
+    while t < tri_count {
+        let base = 84 + t * 50;
+        let ti = t * 3;
+        let i0 = m.tri_indices[ti] * 3;
+        let i1 = m.tri_indices[ti + 1] * 3;
+        let i2 = m.tri_indices[ti + 2] * 3;
+
+        let ax = m.verts_xyz[i0];
+        let ay = m.verts_xyz[i0 + 1];
+        let az = m.verts_xyz[i0 + 2];
+        let bx = m.verts_xyz[i1];
+        let by = m.verts_xyz[i1 + 1];
+        let bz = m.verts_xyz[i1 + 2];
+        let cx = m.verts_xyz[i2];
+        let cy = m.verts_xyz[i2 + 1];
+        let cz = m.verts_xyz[i2 + 2];
+
+        let e1x = bx - ax;
+        let e1y = by - ay;
+        let e1z = bz - az;
+        let e2x = cx - ax;
+        let e2y = cy - ay;
+        let e2z = cz - az;
+        let nx = e1y * e2z - e1z * e2y;
+        let ny = e1z * e2x - e1x * e2z;
+        let nz = e1x * e2y - e1y * e2x;
+        let nl = sqrt(nx * nx + ny * ny + nz * nz);
+        let inv = 1.0 / (nl > 0.000001 ? nl : 1.0);
+
+        buf_write_f32_le(buf, base + 0, nx * inv);
+        buf_write_f32_le(buf, base + 4, ny * inv);
+        buf_write_f32_le(buf, base + 8, nz * inv);
+        buf_write_f32_le(buf, base + 12, ax);
+        buf_write_f32_le(buf, base + 16, ay);
+        buf_write_f32_le(buf, base + 20, az);
+        buf_write_f32_le(buf, base + 24, bx);
+        buf_write_f32_le(buf, base + 28, by);
+        buf_write_f32_le(buf, base + 32, bz);
+        buf_write_f32_le(buf, base + 36, cx);
+        buf_write_f32_le(buf, base + 40, cy);
+        buf_write_f32_le(buf, base + 44, cz);
+        write_u16_le(buf, base + 48, 0);
+        t = t + 1;
+    }
+
+    return fs_write_u8(path, buf, total_bytes);
 }
 
 @fast
 fn export_glb(m: Mesh, path: str) -> i32 {
-    io.print("[GLB Exporter] Writing real binary glTF 2.0 (.glb) with JSON and BIN chunks...");
-    let mut glb_header = alloc_u8(12i64);
-    defer free_buf(glb_header);
-    # Magic bytes 'glTF' (0x46546C67), version 2, total length placeholder
-    glb_header[0] = 0x67;
-    glb_header[1] = 0x6C;
-    glb_header[2] = 0x54;
-    glb_header[3] = 0x46;
-    glb_header[4] = 2;
-    glb_header[5] = 0;
-    glb_header[6] = 0;
-    glb_header[7] = 0;
-    return fs_write_u8(path, glb_header, 12i64);
+    let pos_bytes = m.vert_count * 12;
+    let norm_bytes = m.vert_count * 12;
+    let idx_bytes = m.tri_count * 12;
+    let bin_bytes = pos_bytes + norm_bytes + idx_bytes;
+
+    let json_text = "{\"asset\":{\"version\":\"2.0\",\"generator\":\"AXM-BLENDER\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0,\"name\":\"AXM_Mesh\"}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1},\"indices\":2}]}],\"buffers\":[{\"byteLength\":"
+        + str(bin_bytes)
+        + "}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":"
+        + str(pos_bytes)
+        + ",\"target\":34962},{\"buffer\":0,\"byteOffset\":"
+        + str(pos_bytes)
+        + ",\"byteLength\":"
+        + str(norm_bytes)
+        + ",\"target\":34962},{\"buffer\":0,\"byteOffset\":"
+        + str(pos_bytes + norm_bytes)
+        + ",\"byteLength\":"
+        + str(idx_bytes)
+        + ",\"target\":34963}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":"
+        + str(m.vert_count)
+        + ",\"type\":\"VEC3\"},{\"bufferView\":1,\"componentType\":5126,\"count\":"
+        + str(m.vert_count)
+        + ",\"type\":\"VEC3\"},{\"bufferView\":2,\"componentType\":5125,\"count\":"
+        + str(m.tri_count * 3)
+        + ",\"type\":\"SCALAR\"}]}";
+
+    let raw_json_len = str_len(json_text);
+    let json_pad = (4 - (raw_json_len % 4)) % 4;
+    let json_chunk_len = raw_json_len + json_pad;
+    let total_len = 12 + 8 + json_chunk_len + 8 + bin_bytes;
+
+    let mut glb = alloc_u8(total_len);
+    defer free_buf(glb);
+
+    # GLB Header: magic 'glTF' (0x46546C67), version 2, total byte length
+    write_u32_le(glb, 0, 1179937895);
+    write_u32_le(glb, 4, 2);
+    write_u32_le(glb, 8, total_len);
+
+    # JSON chunk header (0x4E4F534A)
+    write_u32_le(glb, 12, json_chunk_len);
+    write_u32_le(glb, 16, 1313821514);
+    buf_write_str(glb, 20, json_text);
+    let mut p = 0;
+    while p < json_pad {
+        glb[20 + raw_json_len + p] = 32;
+        p = p + 1;
+    }
+
+    # BIN chunk header (0x004E4942)
+    let bin_hdr = 20 + json_chunk_len;
+    write_u32_le(glb, bin_hdr, bin_bytes);
+    write_u32_le(glb, bin_hdr + 4, 5130562);
+    let bin_off = bin_hdr + 8;
+
+    let mut v = 0;
+    while v < m.vert_count * 3 {
+        buf_write_f32_le(glb, bin_off + v * 4, m.verts_xyz[v]);
+        buf_write_f32_le(glb, bin_off + pos_bytes + v * 4, m.normals_xyz[v]);
+        v = v + 1;
+    }
+    let mut i = 0;
+    while i < m.tri_count * 3 {
+        write_u32_le(glb, bin_off + pos_bytes + norm_bytes + i * 4, m.tri_indices[i]);
+        i = i + 1;
+    }
+
+    return fs_write_u8(path, glb, total_len);
 }

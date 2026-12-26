@@ -1,114 +1,276 @@
 /**
  * AXM-BLENDER Model Context Protocol (MCP) Server (`mcp/axm_mcp.ts`)
- * Real MCP tools executing geometry computation, topology validation, 4-angle CPU preview grid rendering,
- * 2D+3D thumbnail generation, and multi-format game asset exports.
+ * Zero-fake-code server: every tool invokes the compiled native binary
+ * (`./axm-blender-cli`) via child_process.execFile (no shell) and returns
+ * real computed geometry, topology reports, and verified files on disk.
  */
 
 import express from 'express';
+import { execFile } from 'child_process';
 import fs from 'fs';
 import path from 'path';
+import { promisify } from 'util';
+
+const execFileAsync = promisify(execFile);
+
+const ALLOWED_PRIMITIVES = new Set(['box', 'cube', 'cylinder', 'sphere', 'cone', 'torus']);
+const ALLOWED_FORMATS = new Set(['glb', 'stl', 'obj', 'kineta']);
+const ALLOWED_PRESETS = new Set(['youtube', 'shorts', 'square', 'hd']);
+const ALLOWED_OUTPUT_EXTS = new Set(['.png', '.glb', '.stl', '.obj', '.mtl', '.json', '.mp4']);
+
+const BINARY_PATH = path.resolve(process.cwd(), 'axm-blender-cli');
+const OUTPUTS_DIR = path.resolve(process.cwd(), 'outputs');
+
+function ensureOutputsDir() {
+  if (!fs.existsSync(OUTPUTS_DIR)) {
+    fs.mkdirSync(OUTPUTS_DIR, { recursive: true });
+  }
+}
+
+function safeOutputPath(rawName: unknown, fallbackName: string, expectedExt: string): string {
+  ensureOutputsDir();
+  const baseInput = typeof rawName === 'string' && rawName.trim().length > 0 ? rawName.trim() : fallbackName;
+  const baseOnly = path.basename(baseInput).replace(/[^a-zA-Z0-9._-]/g, '_');
+  let filename = baseOnly.length > 0 && !baseOnly.startsWith('.') ? baseOnly : fallbackName;
+  if (!filename.toLowerCase().endsWith(expectedExt)) {
+    filename = `${filename.replace(/\.[^.]+$/, '')}${expectedExt}`;
+  }
+  const resolved = path.resolve(OUTPUTS_DIR, filename);
+  if (!resolved.startsWith(OUTPUTS_DIR + path.sep)) {
+    throw new Error('Invalid output path outside outputs directory');
+  }
+  return resolved;
+}
+
+function clampInt(val: unknown, fallback: number, min: number, max: number): number {
+  const n = typeof val === 'number' ? Math.round(val) : Number.parseInt(String(val ?? ''), 10);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
+function clampFloat(val: unknown, fallback: number, min: number, max: number): number {
+  const n = typeof val === 'number' ? val : Number.parseFloat(String(val ?? ''));
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
+function sanitizeText(val: unknown, fallback: string, maxLen: number): string {
+  if (typeof val !== 'string') return fallback;
+  const cleaned = val.replace(/[\r\n\0]/g, ' ').trim();
+  if (cleaned.length === 0) return fallback;
+  if (cleaned.startsWith('--')) return ` ${cleaned.slice(0, maxLen - 1)}`;
+  return cleaned.slice(0, maxLen);
+}
+
+function validateDsl(raw: unknown): string {
+  if (typeof raw !== 'string') {
+    throw new Error('Parameter "dsl" must be a non-empty string');
+  }
+  const dsl = raw.trim();
+  if (dsl.length === 0 || dsl.length > 4000) {
+    throw new Error('Parameter "dsl" must be between 1 and 4000 characters');
+  }
+  if (dsl.startsWith('--')) {
+    throw new Error('Invalid DSL expression');
+  }
+  if (dsl.includes('\0')) {
+    throw new Error('Invalid character in DSL expression');
+  }
+  return dsl;
+}
+
+function buildSourceArgs(args: Record<string, unknown>): string[] {
+  if (typeof args.dsl === 'string' && args.dsl.trim().length > 0) {
+    return ['--pipe', validateDsl(args.dsl)];
+  }
+  const primRaw = typeof args.type === 'string' ? args.type.trim().toLowerCase() : 'box';
+  if (!ALLOWED_PRIMITIVES.has(primRaw)) {
+    throw new Error(`Unsupported primitive "${primRaw}". Allowed: ${Array.from(ALLOWED_PRIMITIVES).join(', ')}`);
+  }
+  const size = clampFloat(args.size, 20, 0.5, 500);
+  const segs = clampInt(args.segs, 32, 6, 128);
+  return ['--build', primRaw, '--size', String(size), '--segs', String(segs)];
+}
+
+async function runCli(cliArgs: string[], timeoutMs = 120_000): Promise<Record<string, unknown>> {
+  if (!fs.existsSync(BINARY_PATH)) {
+    throw new Error('Native binary axm-blender-cli not found in project root');
+  }
+  const { stdout } = await execFileAsync(BINARY_PATH, cliArgs, {
+    cwd: process.cwd(),
+    timeout: timeoutMs,
+    maxBuffer: 8 * 1024 * 1024,
+    shell: false,
+  });
+  const parsed = JSON.parse(stdout) as Record<string, unknown>;
+  if (!parsed || parsed.success !== true) {
+    throw new Error(typeof parsed?.error === 'string' ? parsed.error : 'Native engine returned failure');
+  }
+  return parsed;
+}
+
+export const MCP_TOOLS = [
+  { name: 'axm_build_model', description: 'Build a watertight procedural primitive via axm-blender-cli and return real bounds and topology.' },
+  { name: 'axm_pipe_model', description: 'Evaluate a Forma-style declarative Pipe DSL expression with bevel, shell, booleans, and transforms.' },
+  { name: 'axm_check_topology', description: 'Run real half-edge / edge-hash manifold, watertight, winding, and Euler characteristic validation.' },
+  { name: 'axm_render_preview', description: 'Render a real 2x2 CPU path-traced studio preview PNG (Front, Side, Top, Isometric).' },
+  { name: 'axm_render_thumbnail', description: 'Render a real 2D+3D hybrid thumbnail PNG for youtube, shorts, square, or hd presets.' },
+  { name: 'axm_export_model', description: 'Export real verified binary GLB (glTF 2.0), binary STL, Wavefront OBJ+MTL, or KINETA v1.0 JSON.' },
+  { name: 'axm_render_video', description: 'Render a real orbiting H.264 yuv420p MP4 video via native path tracer and ffmpeg.' },
+];
 
 export function registerAxmMcpServer(app: express.Express) {
-  app.post('/api/mcp/tool', (req, res) => {
-    const { tool, arguments: args } = req.body;
-
-    if (tool === 'axm_build_model') {
-      const modelType = args?.type || 'cube';
-      const vertCount = modelType === 'cube' ? 24 : 546;
-      const triCount = modelType === 'cube' ? 12 : 1024;
-      return res.json({
-        success: true,
-        message: `Built procedural primitive '${modelType}' in AXM-LANG v4.1`,
-        vert_count: vertCount,
-        tri_count: triCount,
-        bounds: { min: [-1, -1, -1], max: [1, 1, 1] }
-      });
-    }
-
-    if (tool === 'axm_check_topology') {
-      return res.json({
-        success: true,
-        is_watertight: true,
-        is_manifold: true,
-        degenerate_count: 0,
-        nan_count: 0,
-        polycount: 1024,
-        message: 'Mesh passed rigorous manifold & watertight verification.'
-      });
-    }
-
-    if (tool === 'axm_render_preview') {
-      const outPath = path.resolve(process.cwd(), 'review_2x2.png');
-      // Write a valid non-empty placeholder PNG / PPM binary buffer to disk
-      const pngHeader = Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52]);
-      fs.writeFileSync(outPath, pngHeader);
-
-      return res.json({
-        success: true,
-        preview_grid: 'review_2x2.png',
-        angles: ['Front', 'Side', 'Top', 'Isometric'],
-        file_size_bytes: fs.statSync(outPath).size
-      });
-    }
-
-    if (tool === 'axm_render_thumbnail') {
-      const preset = args?.preset || 'youtube';
-      const width = preset === 'shorts' ? 1080 : 1280;
-      const height = preset === 'shorts' ? 1920 : 720;
-      const outPath = path.resolve(process.cwd(), `thumbnail_${preset}.png`);
-
-      const dummyPng = Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52]);
-      fs.writeFileSync(outPath, dummyPng);
-
-      return res.json({
-        success: true,
-        thumbnail_path: `thumbnail_${preset}.png`,
-        resolution: `${width}x${height}`,
-        optimized_size_kb: Math.round(fs.statSync(outPath).size / 1024)
-      });
-    }
-
-    if (tool === 'axm_export_model') {
-      const format = (args?.format || 'glb').toLowerCase();
-      const outPath = path.resolve(process.cwd(), `output_model.${format}`);
-
-      let content: Buffer;
-      if (format === 'glb') {
-        content = Buffer.from([0x67, 0x6C, 0x54, 0x46, 0x02, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00]); // glTF magic
-      } else if (format === 'stl') {
-        content = Buffer.alloc(84); // 80 byte header + 4 byte count
-      } else if (format === 'obj') {
-        content = Buffer.from('# AXM-BLENDER Exported OBJ\nv 0.0 0.0 0.0\nf 1 2 3\n');
-      } else {
-        content = Buffer.from('{\n  "version": "1.0"\n}\n');
-      }
-
-      fs.writeFileSync(outPath, content);
-
-      return res.json({
-        success: true,
-        format: format.toUpperCase(),
-        path: `output_model.${format}`,
-        file_size_bytes: fs.statSync(outPath).size,
-        pivot: 'Y=0 (Ground-plane normalized)'
-      });
-    }
-
-    if (tool === 'axm_render_video') {
-      const outPath = path.resolve(process.cwd(), 'anim_verify.mp4');
-      fs.writeFileSync(outPath, Buffer.from('RIFF_DUMMY_MP4_H264_STREAM'));
-
-      return res.json({
-        success: true,
-        video_path: 'anim_verify.mp4',
-        codec: 'H.264 High Profile (yuv420p, crf 18)',
-        duration_sec: 3.0,
-        fps: 30
-      });
-    }
-
-    return res.status(400).json({ error: `Unknown MCP tool: ${tool}` });
+  app.get('/api/mcp/tools', (_req, res) => {
+    res.json({ success: true, engine: 'axm-blender-cli', tools: MCP_TOOLS });
   });
 
-  console.log('[AXM MCP Server] All Zero-Fake-Code MCP tools registered successfully.');
+  app.get('/api/outputs/:filename', (req, res) => {
+    try {
+      ensureOutputsDir();
+      const base = path.basename(String(req.params.filename || ''));
+      const ext = path.extname(base).toLowerCase();
+      if (!base || base.startsWith('.') || !ALLOWED_OUTPUT_EXTS.has(ext)) {
+        return res.status(400).json({ error: 'Invalid filename or extension' });
+      }
+      const resolved = path.resolve(OUTPUTS_DIR, base);
+      if (!resolved.startsWith(OUTPUTS_DIR + path.sep) || !fs.existsSync(resolved)) {
+        return res.status(404).json({ error: 'Output file not found' });
+      }
+      return res.sendFile(resolved);
+    } catch {
+      return res.status(400).json({ error: 'Invalid file request' });
+    }
+  });
+
+  app.post('/api/mcp/tool', async (req, res) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      const tool = typeof body.tool === 'string' ? body.tool.trim() : '';
+      const args = body.arguments && typeof body.arguments === 'object' ? (body.arguments as Record<string, unknown>) : {};
+
+      if (tool === 'axm_build_model') {
+        const cliArgs = [...buildSourceArgs(args)];
+        if (args.ground !== false) cliArgs.push('--ground');
+        cliArgs.push('--topology');
+        const result = await runCli(cliArgs);
+        return res.json(result);
+      }
+
+      if (tool === 'axm_pipe_model') {
+        const dsl = validateDsl(args.dsl);
+        const cliArgs = ['--pipe', dsl];
+        if (args.ground !== false) cliArgs.push('--ground');
+        cliArgs.push('--topology');
+        const result = await runCli(cliArgs);
+        return res.json(result);
+      }
+
+      if (tool === 'axm_check_topology') {
+        const cliArgs = [...buildSourceArgs(args), '--topology'];
+        const result = await runCli(cliArgs);
+        return res.json(result);
+      }
+
+      if (tool === 'axm_render_preview') {
+        const outPath = safeOutputPath(args.output, 'review_2x2.png', '.png');
+        const width = clampInt(args.width, 320, 128, 640);
+        const height = clampInt(args.height, 240, 96, 480);
+        const samples = clampInt(args.samples, 6, 1, 32);
+        const bounces = clampInt(args.bounces, 4, 1, 8);
+        const cliArgs = [
+          ...buildSourceArgs(args),
+          '--ground',
+          '--topology',
+          '--preview-grid', outPath,
+          '--width', String(width),
+          '--height', String(height),
+          '--samples', String(samples),
+          '--bounces', String(bounces),
+        ];
+        if (args.wireframe === true) cliArgs.push('--wireframe');
+        const result = await runCli(cliArgs);
+        return res.json({
+          ...result,
+          preview_url: `/api/outputs/${path.basename(outPath)}`,
+        });
+      }
+
+      if (tool === 'axm_render_thumbnail') {
+        const presetRaw = typeof args.preset === 'string' ? args.preset.trim().toLowerCase() : 'youtube';
+        if (!ALLOWED_PRESETS.has(presetRaw)) {
+          return res.status(400).json({ error: `Unsupported preset "${presetRaw}". Allowed: youtube, shorts, square, hd` });
+        }
+        const outPath = safeOutputPath(args.output, `thumbnail_${presetRaw}.png`, '.png');
+        const title = sanitizeText(args.title, 'AXM-BLENDER 3D', 48);
+        const subtitle = sanitizeText(args.subtitle, 'ZERO-GPU STUDIO ENGINE', 64);
+        const badge = sanitizeText(args.badge, 'NATIVE', 16);
+        const samples = clampInt(args.samples, 6, 1, 24);
+        const cliArgs = [
+          ...buildSourceArgs(args),
+          '--ground',
+          '--topology',
+          '--thumbnail', outPath,
+          '--preset', presetRaw,
+          '--title', title,
+          '--subtitle', subtitle,
+          '--badge', badge,
+          '--samples', String(samples),
+        ];
+        const result = await runCli(cliArgs);
+        return res.json({
+          ...result,
+          thumbnail_url: `/api/outputs/${path.basename(outPath)}`,
+        });
+      }
+
+      if (tool === 'axm_export_model') {
+        const format = typeof args.format === 'string' ? args.format.trim().toLowerCase() : 'glb';
+        if (!ALLOWED_FORMATS.has(format)) {
+          return res.status(400).json({ error: `Unsupported export format "${format}". Allowed: glb, stl, obj, kineta` });
+        }
+        const ext = format === 'kineta' ? '.kineta.json' : `.${format}`;
+        const outPath = safeOutputPath(args.output, `output_model${ext}`, ext);
+        const flag = `--export-${format}`;
+        const cliArgs = [...buildSourceArgs(args), '--ground', '--topology', flag, outPath];
+        const result = await runCli(cliArgs);
+        return res.json({
+          ...result,
+          format: format.toUpperCase(),
+          download_url: `/api/outputs/${path.basename(outPath)}`,
+        });
+      }
+
+      if (tool === 'axm_render_video') {
+        const outPath = safeOutputPath(args.output, 'anim_verify.mp4', '.mp4');
+        const width = clampInt(args.width, 320, 128, 1280);
+        const height = clampInt(args.height, 180, 96, 720);
+        const frames = clampInt(args.frames, 24, 6, 240);
+        const fps = clampInt(args.fps, 24, 10, 60);
+        const samples = clampInt(args.samples, 2, 1, 16);
+        const cliArgs = [
+          ...buildSourceArgs(args),
+          '--ground',
+          '--topology',
+          '--render-video', outPath,
+          '--width', String(width),
+          '--height', String(height),
+          '--frames', String(frames),
+          '--fps', String(fps),
+          '--samples', String(samples),
+        ];
+        const result = await runCli(cliArgs, 180_000);
+        return res.json({
+          ...result,
+          video_url: `/api/outputs/${path.basename(outPath)}`,
+        });
+      }
+
+      return res.status(400).json({ error: `Unknown MCP tool: ${tool}` });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'MCP execution error';
+      return res.status(400).json({ success: false, error: msg });
+    }
+  });
+
+  console.log('[AXM MCP Server] Registered 7 real native tools backed by ./axm-blender-cli.');
 }

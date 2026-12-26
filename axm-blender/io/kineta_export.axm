@@ -1,9 +1,58 @@
-# AXM-BLENDER KINETA v1.0 Scene Bridge (`io/kineta_export.axm`)
-# Strict AXM v4.1 syntax: let, let mut, fn name(...) -> ret, struct, @fast, require.
+# AXM-BLENDER KINETA v1.0 Scene Bridge (io/kineta_export.axm)
+# Serializes actual computed mesh bounds, vertex/triangle counts, topology, and camera.
 
 @fast
-fn export_to_kineta(mesh: Mesh, path: str) -> i32 {
-    io.print("[KINETA Bridge] Exporting camera keyframes, meshes, and render passes to KINETA v1.0 JSON...");
-    let kineta_json = "{\n  \"version\": \"1.0\",\n  \"meta\": {\n    \"generator\": \"AXM-BLENDER v4.1\",\n    \"target\": \"native\"\n  },\n  \"canvas\": {\n    \"width\": 1920,\n    \"height\": 1080,\n    \"fps\": 60\n  },\n  \"camera\": {\n    \"fov\": 60.0,\n    \"position\": [0.0, 4.0, -8.0],\n    \"target\": [0.0, 0.0, 0.0]\n  },\n  \"scenes\": [\n    {\n      \"name\": \"MainScene\",\n      \"layers\": [\n        {\n          \"type\": \"3d_mesh\",\n          \"vert_count\": 24,\n          \"tri_count\": 12,\n          \"transform\": {\n            \"position\": [0.0, 0.0, 0.0],\n            \"rotation\": [0.0, 0.0, 0.0],\n            \"scale\": [1.0, 1.0, 1.0]\n          }\n        }\n      ]\n    }\n  ]\n}\n";
+fn export_to_kineta(m: Mesh, topo: TopologyReport, path: str, dsl_src: str) -> i32 {
+    let mut min_x = 0.0;
+    let mut min_y = 0.0;
+    let mut min_z = 0.0;
+    let mut max_x = 0.0;
+    let mut max_y = 0.0;
+    let mut max_z = 0.0;
+
+    if m.vert_count > 0 {
+        min_x = m.verts_xyz[0];
+        min_y = m.verts_xyz[1];
+        min_z = m.verts_xyz[2];
+        max_x = min_x;
+        max_y = min_y;
+        max_z = min_z;
+        let mut i = 1;
+        while i < m.vert_count {
+            let idx = i * 3;
+            let x = m.verts_xyz[idx];
+            let y = m.verts_xyz[idx + 1];
+            let z = m.verts_xyz[idx + 2];
+            if x < min_x { min_x = x; }
+            if y < min_y { min_y = y; }
+            if z < min_z { min_z = z; }
+            if x > max_x { max_x = x; }
+            if y > max_y { max_y = y; }
+            if z > max_z { max_z = z; }
+            i = i + 1;
+        }
+    }
+
+    let cx = (min_x + max_x) * 0.5;
+    let cy = (min_y + max_y) * 0.5;
+    let cz = (min_z + max_z) * 0.5;
+
+    let kineta_json = "{\n"
+        + "  \"version\": \"1.0\",\n"
+        + "  \"meta\": { \"generator\": \"AXM-BLENDER\", \"source\": \"" + dsl_src + "\" },\n"
+        + "  \"canvas\": { \"width\": 1920, \"height\": 1080, \"fps\": 30 },\n"
+        + "  \"camera\": { \"fov\": 38.0, \"target\": [" + str(cx) + ", " + str(cy) + ", " + str(cz) + "] },\n"
+        + "  \"scenes\": [{\n"
+        + "    \"name\": \"MainScene\",\n"
+        + "    \"layers\": [{\n"
+        + "      \"type\": \"3d_mesh\",\n"
+        + "      \"vert_count\": " + str(m.vert_count) + ",\n"
+        + "      \"tri_count\": " + str(m.tri_count) + ",\n"
+        + "      \"bounds\": { \"min\": [" + str(min_x) + ", " + str(min_y) + ", " + str(min_z) + "], \"max\": [" + str(max_x) + ", " + str(max_y) + ", " + str(max_z) + "] },\n"
+        + "      \"topology\": { \"is_manifold\": " + str(topo.is_manifold) + ", \"is_watertight\": " + str(topo.is_watertight) + ", \"open_edges\": " + str(topo.open_edges) + ", \"non_manifold_edges\": " + str(topo.non_manifold_edges) + ", \"euler\": " + str(topo.euler_characteristic) + " }\n"
+        + "    }]\n"
+        + "  }]\n"
+        + "}\n";
+
     return fs_write_str(path, kineta_json);
 }

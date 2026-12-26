@@ -1,0 +1,226 @@
+#ifndef AXM_MATH3D_HPP
+#define AXM_MATH3D_HPP
+
+#include <cmath>
+#include <cstdint>
+#include <algorithm>
+#include <limits>
+
+namespace axm {
+
+constexpr double PI = 3.14159265358979323846;
+
+struct Vec2 {
+    float x = 0.0f, y = 0.0f;
+};
+
+struct Vec3 {
+    float x = 0.0f, y = 0.0f, z = 0.0f;
+    Vec3() = default;
+    Vec3(float x_, float y_, float z_) : x(x_), y(y_), z(z_) {}
+    Vec3 operator+(const Vec3& b) const { return {x + b.x, y + b.y, z + b.z}; }
+    Vec3 operator-(const Vec3& b) const { return {x - b.x, y - b.y, z - b.z}; }
+    Vec3 operator-() const { return {-x, -y, -z}; }
+    Vec3 operator*(float s) const { return {x * s, y * s, z * s}; }
+    Vec3 operator*(const Vec3& b) const { return {x * b.x, y * b.y, z * b.z}; }
+    Vec3 operator/(float s) const { float inv = 1.0f / s; return {x * inv, y * inv, z * inv}; }
+    Vec3& operator+=(const Vec3& b) { x += b.x; y += b.y; z += b.z; return *this; }
+    Vec3& operator*=(float s) { x *= s; y *= s; z *= s; return *this; }
+    Vec3& operator*=(const Vec3& b) { x *= b.x; y *= b.y; z *= b.z; return *this; }
+    float& operator[](int i) { return i == 0 ? x : (i == 1 ? y : z); }
+    float operator[](int i) const { return i == 0 ? x : (i == 1 ? y : z); }
+};
+
+inline Vec3 operator*(float s, const Vec3& v) { return v * s; }
+inline float dot(const Vec3& a, const Vec3& b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+inline Vec3 cross(const Vec3& a, const Vec3& b) {
+    return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+}
+inline float length_sq(const Vec3& a) { return dot(a, a); }
+inline float length(const Vec3& a) { return std::sqrt(length_sq(a)); }
+inline Vec3 normalize(const Vec3& a) {
+    float l = length(a);
+    return l > 1e-12f ? a / l : Vec3(0.0f, 1.0f, 0.0f);
+}
+inline Vec3 vmin(const Vec3& a, const Vec3& b) {
+    return {std::min(a.x, b.x), std::min(a.y, b.y), std::min(a.z, b.z)};
+}
+inline Vec3 vmax(const Vec3& a, const Vec3& b) {
+    return {std::max(a.x, b.x), std::max(a.y, b.y), std::max(a.z, b.z)};
+}
+inline Vec3 lerp(const Vec3& a, const Vec3& b, float t) { return a + (b - a) * t; }
+inline Vec3 reflect(const Vec3& v, const Vec3& n) { return v - n * (2.0f * dot(v, n)); }
+inline bool is_finite(const Vec3& v) {
+    return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+}
+inline Vec3 clamp01(const Vec3& v) {
+    return {std::clamp(v.x, 0.0f, 1.0f), std::clamp(v.y, 0.0f, 1.0f), std::clamp(v.z, 0.0f, 1.0f)};
+}
+
+// Double-precision vector for robust CSG BSP splitting
+struct Vec3d {
+    double x = 0.0, y = 0.0, z = 0.0;
+    Vec3d() = default;
+    Vec3d(double x_, double y_, double z_) : x(x_), y(y_), z(z_) {}
+    explicit Vec3d(const Vec3& v) : x(v.x), y(v.y), z(v.z) {}
+    Vec3 to_f() const { return {static_cast<float>(x), static_cast<float>(y), static_cast<float>(z)}; }
+    Vec3d operator+(const Vec3d& b) const { return {x + b.x, y + b.y, z + b.z}; }
+    Vec3d operator-(const Vec3d& b) const { return {x - b.x, y - b.y, z - b.z}; }
+    Vec3d operator-() const { return {-x, -y, -z}; }
+    Vec3d operator*(double s) const { return {x * s, y * s, z * s}; }
+    Vec3d operator/(double s) const { double inv = 1.0 / s; return {x * inv, y * inv, z * inv}; }
+};
+inline double dot(const Vec3d& a, const Vec3d& b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+inline Vec3d cross(const Vec3d& a, const Vec3d& b) {
+    return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+}
+inline double length(const Vec3d& a) { return std::sqrt(dot(a, a)); }
+inline Vec3d normalize(const Vec3d& a) {
+    double l = length(a);
+    return l > 1e-15 ? a / l : Vec3d(0.0, 1.0, 0.0);
+}
+inline Vec3d lerp(const Vec3d& a, const Vec3d& b, double t) { return a + (b - a) * t; }
+
+// Branchless orthonormal basis (Duff et al. 2017)
+inline void build_onb(const Vec3& n, Vec3& b1, Vec3& b2) {
+    float s = std::copysign(1.0f, n.z);
+    float a = -1.0f / (s + n.z);
+    float b = n.x * n.y * a;
+    b1 = {1.0f + s * n.x * n.x * a, s * b, -s * n.x};
+    b2 = {b, s + n.y * n.y * a, -n.y};
+}
+
+struct Ray {
+    Vec3 origin;
+    Vec3 dir;
+    Vec3 inv_dir;
+    Ray(const Vec3& o, const Vec3& d) : origin(o), dir(d) {
+        inv_dir = {
+            std::fabs(d.x) > 1e-12f ? 1.0f / d.x : (d.x >= 0 ? 1e30f : -1e30f),
+            std::fabs(d.y) > 1e-12f ? 1.0f / d.y : (d.y >= 0 ? 1e30f : -1e30f),
+            std::fabs(d.z) > 1e-12f ? 1.0f / d.z : (d.z >= 0 ? 1e30f : -1e30f)
+        };
+    }
+};
+
+struct AABB {
+    Vec3 bmin{std::numeric_limits<float>::infinity(),
+              std::numeric_limits<float>::infinity(),
+              std::numeric_limits<float>::infinity()};
+    Vec3 bmax{-std::numeric_limits<float>::infinity(),
+              -std::numeric_limits<float>::infinity(),
+              -std::numeric_limits<float>::infinity()};
+
+    void expand(const Vec3& p) {
+        bmin = vmin(bmin, p);
+        bmax = vmax(bmax, p);
+    }
+    void expand(const AABB& b) {
+        bmin = vmin(bmin, b.bmin);
+        bmax = vmax(bmax, b.bmax);
+    }
+    Vec3 extent() const { return bmax - bmin; }
+    Vec3 center() const { return (bmin + bmax) * 0.5f; }
+    float surface_area() const {
+        Vec3 e = extent();
+        if (e.x < 0 || e.y < 0 || e.z < 0) return 0.0f;
+        return 2.0f * (e.x * e.y + e.y * e.z + e.z * e.x);
+    }
+    int longest_axis() const {
+        Vec3 e = extent();
+        if (e.x >= e.y && e.x >= e.z) return 0;
+        if (e.y >= e.z) return 1;
+        return 2;
+    }
+    bool hit(const Ray& r, float tmin, float tmax) const {
+        for (int i = 0; i < 3; ++i) {
+            float t0 = (bmin[i] - r.origin[i]) * r.inv_dir[i];
+            float t1 = (bmax[i] - r.origin[i]) * r.inv_dir[i];
+            if (t0 > t1) std::swap(t0, t1);
+            tmin = t0 > tmin ? t0 : tmin;
+            tmax = t1 < tmax ? t1 : tmax;
+            if (tmax < tmin) return false;
+        }
+        return true;
+    }
+    bool hit_dist(const Ray& r, float tmin, float tmax, float& out_t) const {
+        for (int i = 0; i < 3; ++i) {
+            float t0 = (bmin[i] - r.origin[i]) * r.inv_dir[i];
+            float t1 = (bmax[i] - r.origin[i]) * r.inv_dir[i];
+            if (t0 > t1) std::swap(t0, t1);
+            tmin = t0 > tmin ? t0 : tmin;
+            tmax = t1 < tmax ? t1 : tmax;
+            if (tmax < tmin) return false;
+        }
+        out_t = tmin;
+        return true;
+    }
+};
+
+// Moller-Trumbore ray-triangle intersection
+inline bool ray_triangle(const Ray& r, const Vec3& v0, const Vec3& v1, const Vec3& v2,
+                         float tmax, float& out_t, float& out_u, float& out_v) {
+    Vec3 e1 = v1 - v0;
+    Vec3 e2 = v2 - v0;
+    Vec3 p = cross(r.dir, e2);
+    float det = dot(e1, p);
+    if (std::fabs(det) < 1e-9f) return false;
+    float inv_det = 1.0f / det;
+    Vec3 tvec = r.origin - v0;
+    float u = dot(tvec, p) * inv_det;
+    if (u < -1e-6f || u > 1.0f + 1e-6f) return false;
+    Vec3 q = cross(tvec, e1);
+    float v = dot(r.dir, q) * inv_det;
+    if (v < -1e-6f || u + v > 1.0f + 1e-6f) return false;
+    float t = dot(e2, q) * inv_det;
+    if (t > 1e-4f && t < tmax) {
+        out_t = t;
+        out_u = std::clamp(u, 0.0f, 1.0f);
+        out_v = std::clamp(v, 0.0f, 1.0f - out_u);
+        return true;
+    }
+    return false;
+}
+
+// Fast deterministic PCG32 RNG
+struct Rng {
+    uint64_t state;
+    uint64_t inc;
+    explicit Rng(uint64_t seed = 0x853c49e6748fea9bULL, uint64_t seq = 1) {
+        state = 0;
+        inc = (seq << 1u) | 1u;
+        next_u32();
+        state += seed;
+        next_u32();
+    }
+    uint32_t next_u32() {
+        uint64_t old = state;
+        state = old * 6364136223846793005ULL + inc;
+        uint32_t xorshifted = static_cast<uint32_t>(((old >> 18u) ^ old) >> 27u);
+        uint32_t rot = static_cast<uint32_t>(old >> 59u);
+        return (xorshifted >> rot) | (xorshifted << ((32u - rot) & 31u));
+    }
+    float next_f32() {
+        return (next_u32() >> 8) * (1.0f / 16777216.0f);
+    }
+};
+
+// Rotate vector by Euler angles (XYZ degrees)
+inline Vec3 rotate_euler_deg(const Vec3& p, const Vec3& deg) {
+    float rx = deg.x * static_cast<float>(PI / 180.0);
+    float ry = deg.y * static_cast<float>(PI / 180.0);
+    float rz = deg.z * static_cast<float>(PI / 180.0);
+    // X
+    float cx = std::cos(rx), sx = std::sin(rx);
+    Vec3 a = {p.x, p.y * cx - p.z * sx, p.y * sx + p.z * cx};
+    // Y
+    float cy = std::cos(ry), sy = std::sin(ry);
+    Vec3 b = {a.x * cy + a.z * sy, a.y, -a.x * sy + a.z * cy};
+    // Z
+    float cz = std::cos(rz), sz = std::sin(rz);
+    return {b.x * cz - b.y * sz, b.x * sz + b.y * cz, b.z};
+}
+
+} // namespace axm
+
+#endif

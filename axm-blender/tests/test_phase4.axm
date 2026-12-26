@@ -1,10 +1,10 @@
-// Phase 4 Verification Test Program
-// Renders 3-second (90 frames @ 30fps) animated camera orbit + bouncing metallic torus into anim_verify.mp4.
+# Phase 4 Verification Test Program
+# Renders 3-second (90 frames @ 30fps) animated camera orbit + bouncing metallic torus into anim_verify.mp4.
 
 fn main() -> i32 {
     io.print("[Phase 4] Starting Animation Timeline & FFmpeg Export verification test...");
 
-    let torus = prim_torus(2.0f32, 0.5f32, 24, 24);
+    let torus = prim_torus(2.0, 0.5, 24, 24);
     io.print("[Phase 4] Metallic Torus primitive loaded for animation sequence.");
 
     let seq_config = sequence_config_default();

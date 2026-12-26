@@ -1,10 +1,10 @@
-// Phase 6 Verification Test Program
-// Tests headless CLI rendering, contact sheet generation, and KINETA v1.0 JSON bridge export.
+# Phase 6 Verification Test Program
+# Tests headless CLI rendering, contact sheet generation, and KINETA v1.0 JSON bridge export.
 
 fn main() -> i32 {
     io.print("[Phase 6] Starting Headless AI-Agent CLI & KINETA Integration verification test...");
 
-    let cube = prim_cube(2.0f32);
+    let cube = prim_cube(2.0);
 
     let kineta_res = export_to_kineta(cube, "scene.kineta.json");
     if kineta_res != 0 {

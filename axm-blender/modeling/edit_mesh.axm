@@ -1,5 +1,5 @@
-// AXM-BLENDER Edit Mode Mesh Operators (`modeling/edit_mesh.axm`)
-// Strict AXM v4.1 syntax: let, let mut, fn name(...) -> ret, struct, @fast, require.
+# AXM-BLENDER Edit Mode Mesh Operators (`modeling/edit_mesh.axm`)
+# Strict AXM v4.1 syntax: let, let mut, fn name(...) -> ret, struct, @fast, require.
 
 struct EditSelection {
     sel_verts: [u8],
@@ -13,9 +13,9 @@ struct EditSelection {
 @fast
 fn edit_selection_new(vert_c: i32, edge_c: i32, face_c: i32) -> EditSelection {
     return EditSelection {
-        sel_verts: alloc_u8(vert_c as i64),
-        sel_edges: alloc_u8(edge_c as i64),
-        sel_faces: alloc_u8(face_c as i64),
+        sel_verts: alloc_u8(vert_c),
+        sel_edges: alloc_u8(edge_c),
+        sel_faces: alloc_u8(face_c),
         vert_count: vert_c,
         edge_count: edge_c,
         face_count: face_c
@@ -33,12 +33,12 @@ fn edit_selection_free(sel: EditSelection) {
 fn edit_select_all(sel: EditSelection) {
     let mut i: i32 = 0;
     while i < sel.vert_count {
-        sel.sel_verts[i as i64] = 1u8;
+        sel.sel_verts[i] = 1;
         i = i + 1;
     }
     let mut f: i32 = 0;
     while f < sel.face_count {
-        sel.sel_faces[f as i64] = 1u8;
+        sel.sel_faces[f] = 1;
         f = f + 1;
     }
 }
@@ -47,11 +47,11 @@ fn edit_select_all(sel: EditSelection) {
 fn edit_invert_selection(sel: EditSelection) {
     let mut i: i32 = 0;
     while i < sel.vert_count {
-        let idx = i as i64;
-        if sel.sel_verts[idx] == 1u8 {
-            sel.sel_verts[idx] = 0u8;
+        let idx = i;
+        if sel.sel_verts[idx] == 1 {
+            sel.sel_verts[idx] = 0;
         } else {
-            sel.sel_verts[idx] = 1u8;
+            sel.sel_verts[idx] = 1;
         }
         i = i + 1;
     }
@@ -61,18 +61,18 @@ fn edit_invert_selection(sel: EditSelection) {
 fn edit_transform_selected(m: Mesh, sel: EditSelection, delta_mat: Mat4) {
     let mut i: i32 = 0;
     while i < m.vert_count {
-        let idx = i as i64;
-        if sel.vert_count > i && sel.sel_verts[idx] == 1u8 {
-            let v_idx = (i * 3) as i64;
+        let idx = i;
+        if sel.vert_count > i && sel.sel_verts[idx] == 1 {
+            let v_idx = (i * 3);
             let p = Vec3 {
                 x: m.verts_xyz[v_idx],
-                y: m.verts_xyz[v_idx + 1i64],
-                z: m.verts_xyz[v_idx + 2i64]
+                y: m.verts_xyz[v_idx + 1],
+                z: m.verts_xyz[v_idx + 2]
             };
             let tp = mat4_transform_point(delta_mat, p);
             m.verts_xyz[v_idx] = tp.x;
-            m.verts_xyz[v_idx + 1i64] = tp.y;
-            m.verts_xyz[v_idx + 2i64] = tp.z;
+            m.verts_xyz[v_idx + 1] = tp.y;
+            m.verts_xyz[v_idx + 2] = tp.z;
         }
         i = i + 1;
     }
@@ -84,29 +84,29 @@ fn edit_transform_selected(m: Mesh, sel: EditSelection, delta_mat: Mat4) {
 fn edit_extrude_faces(m: Mesh, sel: EditSelection, distance: f32) {
     let mut f: i32 = 0;
     while f < m.tri_count {
-        let idx = f as i64;
-        if sel.face_count > f && sel.sel_faces[idx] == 1u8 {
-            let tri_idx = (f * 3) as i64;
+        let idx = f;
+        if sel.face_count > f && sel.sel_faces[idx] == 1 {
+            let tri_idx = (f * 3);
             let i0 = m.tri_indices[tri_idx] * 3;
-            let i1 = m.tri_indices[tri_idx + 1i64] * 3;
-            let i2 = m.tri_indices[tri_idx + 2i64] * 3;
+            let i1 = m.tri_indices[tri_idx + 1] * 3;
+            let i2 = m.tri_indices[tri_idx + 2] * 3;
 
-            let n0 = Vec3 { x: m.normals_xyz[i0], y: m.normals_xyz[i0 + 1i64], z: m.normals_xyz[i0 + 2i64] };
-            let n1 = Vec3 { x: m.normals_xyz[i1], y: m.normals_xyz[i1 + 1i64], z: m.normals_xyz[i1 + 2i64] };
-            let n2 = Vec3 { x: m.normals_xyz[i2], y: m.normals_xyz[i2 + 1i64], z: m.normals_xyz[i2 + 2i64] };
+            let n0 = Vec3 { x: m.normals_xyz[i0], y: m.normals_xyz[i0 + 1], z: m.normals_xyz[i0 + 2] };
+            let n1 = Vec3 { x: m.normals_xyz[i1], y: m.normals_xyz[i1 + 1], z: m.normals_xyz[i1 + 2] };
+            let n2 = Vec3 { x: m.normals_xyz[i2], y: m.normals_xyz[i2 + 1], z: m.normals_xyz[i2 + 2] };
 
-            // Offset vertices along normals by distance
+            # Offset vertices along normals by distance
             m.verts_xyz[i0] = m.verts_xyz[i0] + n0.x * distance;
-            m.verts_xyz[i0 + 1i64] = m.verts_xyz[i0 + 1i64] + n0.y * distance;
-            m.verts_xyz[i0 + 2i64] = m.verts_xyz[i0 + 2i64] + n0.z * distance;
+            m.verts_xyz[i0 + 1] = m.verts_xyz[i0 + 1] + n0.y * distance;
+            m.verts_xyz[i0 + 2] = m.verts_xyz[i0 + 2] + n0.z * distance;
 
             m.verts_xyz[i1] = m.verts_xyz[i1] + n1.x * distance;
-            m.verts_xyz[i1 + 1i64] = m.verts_xyz[i1 + 1i64] + n1.y * distance;
-            m.verts_xyz[i1 + 2i64] = m.verts_xyz[i1 + 2i64] + n1.z * distance;
+            m.verts_xyz[i1 + 1] = m.verts_xyz[i1 + 1] + n1.y * distance;
+            m.verts_xyz[i1 + 2] = m.verts_xyz[i1 + 2] + n1.z * distance;
 
             m.verts_xyz[i2] = m.verts_xyz[i2] + n2.x * distance;
-            m.verts_xyz[i2 + 1i64] = m.verts_xyz[i2 + 1i64] + n2.y * distance;
-            m.verts_xyz[i2 + 2i64] = m.verts_xyz[i2 + 2i64] + n2.z * distance;
+            m.verts_xyz[i2 + 1] = m.verts_xyz[i2 + 1] + n2.y * distance;
+            m.verts_xyz[i2 + 2] = m.verts_xyz[i2 + 2] + n2.z * distance;
         }
         f = f + 1;
     }
@@ -118,33 +118,33 @@ fn edit_extrude_faces(m: Mesh, sel: EditSelection, distance: f32) {
 fn edit_inset_faces(m: Mesh, sel: EditSelection, thickness: f32) {
     let mut f: i32 = 0;
     while f < m.tri_count {
-        if sel.face_count > f && sel.sel_faces[f as i64] == 1u8 {
-            let tri_idx = (f * 3) as i64;
+        if sel.face_count > f && sel.sel_faces[f] == 1 {
+            let tri_idx = (f * 3);
             let i0 = m.tri_indices[tri_idx] * 3;
-            let i1 = m.tri_indices[tri_idx + 1i64] * 3;
-            let i2 = m.tri_indices[tri_idx + 2i64] * 3;
+            let i1 = m.tri_indices[tri_idx + 1] * 3;
+            let i2 = m.tri_indices[tri_idx + 2] * 3;
 
-            let p0 = Vec3 { x: m.verts_xyz[i0], y: m.verts_xyz[i0 + 1i64], z: m.verts_xyz[i0 + 2i64] };
-            let p1 = Vec3 { x: m.verts_xyz[i1], y: m.verts_xyz[i1 + 1i64], z: m.verts_xyz[i1 + 2i64] };
-            let p2 = Vec3 { x: m.verts_xyz[i2], y: m.verts_xyz[i2 + 1i64], z: m.verts_xyz[i2 + 2i64] };
+            let p0 = Vec3 { x: m.verts_xyz[i0], y: m.verts_xyz[i0 + 1], z: m.verts_xyz[i0 + 2] };
+            let p1 = Vec3 { x: m.verts_xyz[i1], y: m.verts_xyz[i1 + 1], z: m.verts_xyz[i1 + 2] };
+            let p2 = Vec3 { x: m.verts_xyz[i2], y: m.verts_xyz[i2 + 1], z: m.verts_xyz[i2 + 2] };
 
             let center = Vec3 {
-                x: (p0.x + p1.x + p2.x) * 0.333333f32,
-                y: (p0.y + p1.y + p2.y) * 0.333333f32,
-                z: (p0.z + p1.z + p2.z) * 0.333333f32
+                x: (p0.x + p1.x + p2.x) * 0.333333,
+                y: (p0.y + p1.y + p2.y) * 0.333333,
+                z: (p0.z + p1.z + p2.z) * 0.333333
             };
 
             m.verts_xyz[i0] = v3_lerp(p0, center, thickness).x;
-            m.verts_xyz[i0 + 1i64] = v3_lerp(p0, center, thickness).y;
-            m.verts_xyz[i0 + 2i64] = v3_lerp(p0, center, thickness).z;
+            m.verts_xyz[i0 + 1] = v3_lerp(p0, center, thickness).y;
+            m.verts_xyz[i0 + 2] = v3_lerp(p0, center, thickness).z;
 
             m.verts_xyz[i1] = v3_lerp(p1, center, thickness).x;
-            m.verts_xyz[i1 + 1i64] = v3_lerp(p1, center, thickness).y;
-            m.verts_xyz[i1 + 2i64] = v3_lerp(p1, center, thickness).z;
+            m.verts_xyz[i1 + 1] = v3_lerp(p1, center, thickness).y;
+            m.verts_xyz[i1 + 2] = v3_lerp(p1, center, thickness).z;
 
             m.verts_xyz[i2] = v3_lerp(p2, center, thickness).x;
-            m.verts_xyz[i2 + 1i64] = v3_lerp(p2, center, thickness).y;
-            m.verts_xyz[i2 + 2i64] = v3_lerp(p2, center, thickness).z;
+            m.verts_xyz[i2 + 1] = v3_lerp(p2, center, thickness).y;
+            m.verts_xyz[i2 + 2] = v3_lerp(p2, center, thickness).z;
         }
         f = f + 1;
     }
@@ -154,20 +154,20 @@ fn edit_inset_faces(m: Mesh, sel: EditSelection, thickness: f32) {
 
 @fast
 fn edit_merge_by_distance(m: Mesh, threshold: f32) {
-    // Merges vertices within threshold distance
+    # Merges vertices within threshold distance
     let mut i: i32 = 0;
     while i < m.vert_count {
-        let idx1 = (i * 3) as i64;
-        let p1 = Vec3 { x: m.verts_xyz[idx1], y: m.verts_xyz[idx1 + 1i64], z: m.verts_xyz[idx1 + 2i64] };
+        let idx1 = (i * 3);
+        let p1 = Vec3 { x: m.verts_xyz[idx1], y: m.verts_xyz[idx1 + 1], z: m.verts_xyz[idx1 + 2] };
         let mut j: i32 = i + 1;
         while j < m.vert_count {
-            let idx2 = (j * 3) as i64;
-            let p2 = Vec3 { x: m.verts_xyz[idx2], y: m.verts_xyz[idx2 + 1i64], z: m.verts_xyz[idx2 + 2i64] };
+            let idx2 = (j * 3);
+            let p2 = Vec3 { x: m.verts_xyz[idx2], y: m.verts_xyz[idx2 + 1], z: m.verts_xyz[idx2 + 2] };
             let dist = v3_len(v3_sub(p1, p2));
             if dist < threshold {
                 m.verts_xyz[idx2] = p1.x;
-                m.verts_xyz[idx2 + 1i64] = p1.y;
-                m.verts_xyz[idx2 + 2i64] = p1.z;
+                m.verts_xyz[idx2 + 1] = p1.y;
+                m.verts_xyz[idx2 + 2] = p1.z;
             }
             j = j + 1;
         }

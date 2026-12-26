@@ -1,5 +1,5 @@
-// AXM-BLENDER Core 3D Math Library (`core/math3d.axm`)
-// Strict AXM v4.1 syntax: let, let mut, fn name(...) -> ret, struct, @fast, require.
+# AXM-BLENDER Core 3D Math Library (`core/math3d.axm`)
+# Strict AXM v4.1 syntax: let, let mut, fn name(...) -> ret, struct, @fast, require.
 
 struct Vec2 {
     x: f32,
@@ -43,7 +43,7 @@ struct AABB {
     max: Vec3
 }
 
-// Vector 3 operations
+# Vector 3 operations
 @fast
 fn v3_new(x: f32, y: f32, z: f32) -> Vec3 {
     return Vec3 { x: x, y: y, z: z };
@@ -86,19 +86,19 @@ fn v3_cross(a: Vec3, b: Vec3) -> Vec3 {
 @fast
 fn v3_len(a: Vec3) -> f32 {
     let d = v3_dot(a, a);
-    if d <= 0.0f32 {
-        return 0.0f32;
+    if d <= 0.0 {
+        return 0.0;
     }
-    return pow(d, 0.5f32);
+    return pow(d, 0.5);
 }
 
 @fast
 fn v3_norm(a: Vec3) -> Vec3 {
     let l = v3_len(a);
-    if l < 0.00001f32 {
-        return Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 };
+    if l < 0.00001 {
+        return Vec3 { x: 0.0, y: 0.0, z: 0.0 };
     }
-    let inv = 1.0f32 / l;
+    let inv = 1.0 / l;
     return v3_scale(a, inv);
 }
 
@@ -114,7 +114,7 @@ fn v3_lerp(a: Vec3, b: Vec3, t: f32) -> Vec3 {
 @fast
 fn v3_reflect(i: Vec3, n: Vec3) -> Vec3 {
     let d = v3_dot(i, n);
-    let s = v3_scale(n, 2.0f32 * d);
+    let s = v3_scale(n, 2.0 * d);
     return v3_sub(i, s);
 }
 
@@ -122,25 +122,25 @@ fn v3_reflect(i: Vec3, n: Vec3) -> Vec3 {
 fn v3_refract(i: Vec3, n: Vec3, eta: f32) -> Vec3 {
     let cosi = v3_dot(i, n);
     let mut costyi = cosi;
-    if costyi < -1.0f32 { costyi = -1.0f32; }
-    if costyi > 1.0f32 { costyi = 1.0f32; }
-    let mut etai = 1.0f32;
+    if costyi < -1.0 { costyi = -1.0; }
+    if costyi > 1.0 { costyi = 1.0; }
+    let mut etai = 1.0;
     let mut etat = eta;
     let mut n_prim = n;
-    if costyi < 0.0f32 {
+    if costyi < 0.0 {
         costyi = -costyi;
     } else {
         etai = eta;
-        etat = 1.0f32;
-        n_prim = v3_scale(n, -1.0f32);
+        etat = 1.0;
+        n_prim = v3_scale(n, -1.0);
     }
     let ratio = etai / etat;
-    let k = 1.0f32 - ratio * ratio * (1.0f32 - costyi * costyi);
-    if k < 0.0f32 {
-        return Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 };
+    let k = 1.0 - ratio * ratio * (1.0 - costyi * costyi);
+    if k < 0.0 {
+        return Vec3 { x: 0.0, y: 0.0, z: 0.0 };
     }
     let r_out_perp = v3_scale(v3_sub(i, v3_scale(n_prim, costyi)), ratio);
-    let r_out_parallel = v3_scale(n_prim, -pow(k, 0.5f32));
+    let r_out_parallel = v3_scale(n_prim, -pow(k, 0.5));
     return v3_add(r_out_perp, r_out_parallel);
 }
 
@@ -160,15 +160,15 @@ fn v3_max(a: Vec3, b: Vec3) -> Vec3 {
     return Vec3 { x: mx, y: my, z: mz };
 }
 
-// Quaternion operations
+# Quaternion operations
 @fast
 fn quat_identity() -> Quat {
-    return Quat { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 };
+    return Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 };
 }
 
 @fast
 fn quat_from_axis_angle(axis: Vec3, angle_rad: f32) -> Quat {
-    let half = angle_rad * 0.5f32;
+    let half = angle_rad * 0.5;
     let s = sin(half);
     let n = v3_norm(axis);
     return Quat {
@@ -196,16 +196,16 @@ fn quat_slerp(a: Quat, b: Quat, t: f32) -> Quat {
     let mut by = b.y;
     let mut bz = b.z;
     let mut bw = b.w;
-    if cosom < 0.0f32 {
+    if cosom < 0.0 {
         cosom = -cosom;
         bx = -bx; by = -by; bz = -bz; bw = -bw;
     }
-    let mut scl0 = 1.0f32 - t;
+    let mut scl0 = 1.0 - t;
     let mut scl1 = t;
-    if (1.0f32 - cosom) > 0.001f32 {
+    if (1.0 - cosom) > 0.001 {
         let omega = acos(cosom);
         let sinom = sin(omega);
-        scl0 = sin((1.0f32 - t) * omega) / sinom;
+        scl0 = sin((1.0 - t) * omega) / sinom;
         scl1 = sin(t * omega) / sinom;
     }
     return Quat {
@@ -221,8 +221,8 @@ fn quat_rotate_v3(q: Quat, v: Vec3) -> Vec3 {
     let qv = Vec3 { x: q.x, y: q.y, z: q.z };
     let uv = v3_cross(qv, v);
     let uuv = v3_cross(qv, uv);
-    let s_uv = v3_scale(uv, 2.0f32 * q.w);
-    let s_uuv = v3_scale(uuv, 2.0f32);
+    let s_uv = v3_scale(uv, 2.0 * q.w);
+    let s_uuv = v3_scale(uuv, 2.0);
     let res1 = v3_add(v, s_uv);
     return v3_add(res1, s_uuv);
 }
@@ -235,21 +235,21 @@ fn quat_to_mat4(q: Quat) -> Mat4 {
     let wx = q.w * x2; let wy = q.w * y2; let wz = q.w * z2;
 
     return Mat4 {
-        m00: 1.0f32 - (yy + zz), m01: xy - wz,          m02: xz + wy,          m03: 0.0f32,
-        m10: xy + wz,          m11: 1.0f32 - (xx + zz), m12: yz - wx,          m13: 0.0f32,
-        m20: xz - wy,          m21: yz + wx,          m22: 1.0f32 - (xx + yy), m23: 0.0f32,
-        m30: 0.0f32,           m31: 0.0f32,           m32: 0.0f32,           m33: 1.0f32
+        m00: 1.0 - (yy + zz), m01: xy - wz,          m02: xz + wy,          m03: 0.0,
+        m10: xy + wz,          m11: 1.0 - (xx + zz), m12: yz - wx,          m13: 0.0,
+        m20: xz - wy,          m21: yz + wx,          m22: 1.0 - (xx + yy), m23: 0.0,
+        m30: 0.0,           m31: 0.0,           m32: 0.0,           m33: 1.0
     };
 }
 
-// Matrix 4x4 operations
+# Matrix 4x4 operations
 @fast
 fn mat4_identity() -> Mat4 {
     return Mat4 {
-        m00: 1.0f32, m01: 0.0f32, m02: 0.0f32, m03: 0.0f32,
-        m10: 0.0f32, m11: 1.0f32, m12: 0.0f32, m13: 0.0f32,
-        m20: 0.0f32, m21: 0.0f32, m22: 1.0f32, m23: 0.0f32,
-        m30: 0.0f32, m31: 0.0f32, m32: 0.0f32, m33: 1.0f32
+        m00: 1.0, m01: 0.0, m02: 0.0, m03: 0.0,
+        m10: 0.0, m11: 1.0, m12: 0.0, m13: 0.0,
+        m20: 0.0, m21: 0.0, m22: 1.0, m23: 0.0,
+        m30: 0.0, m31: 0.0, m32: 0.0, m33: 1.0
     };
 }
 
@@ -285,7 +285,7 @@ fn mat4_trs(pos: Vec3, rot: Quat, scale: Vec3) -> Mat4 {
         m00: rm.m00 * scale.x, m01: rm.m01 * scale.y, m02: rm.m02 * scale.z, m03: pos.x,
         m10: rm.m10 * scale.x, m11: rm.m11 * scale.y, m12: rm.m12 * scale.z, m13: pos.y,
         m20: rm.m20 * scale.x, m21: rm.m21 * scale.y, m22: rm.m22 * scale.z, m23: pos.z,
-        m30: 0.0f32,          m31: 0.0f32,          m32: 0.0f32,          m33: 1.0f32
+        m30: 0.0,          m31: 0.0,          m32: 0.0,          m33: 1.0
     };
 }
 
@@ -295,8 +295,8 @@ fn mat4_transform_point(m: Mat4, p: Vec3) -> Vec3 {
     let y = m.m10 * p.x + m.m11 * p.y + m.m12 * p.z + m.m13;
     let z = m.m20 * p.x + m.m21 * p.y + m.m22 * p.z + m.m23;
     let w = m.m30 * p.x + m.m31 * p.y + m.m32 * p.z + m.m33;
-    if w != 0.0f32 && w != 1.0f32 {
-        let invw = 1.0f32 / w;
+    if w != 0.0 && w != 1.0 {
+        let invw = 1.0 / w;
         return Vec3 { x: x * invw, y: y * invw, z: z * invw };
     }
     return Vec3 { x: x, y: y, z: z };
@@ -311,12 +311,12 @@ fn mat4_transform_dir(m: Mat4, d: Vec3) -> Vec3 {
     };
 }
 
-// Ray-AABB intersection
+# Ray-AABB intersection
 @fast
 fn ray_aabb_hit(ray: Ray, box: AABB) -> bool {
-    let inv_dx = 1.0f32 / ray.direction.x;
-    let inv_dy = 1.0f32 / ray.direction.y;
-    let inv_dz = 1.0f32 / ray.direction.z;
+    let inv_dx = 1.0 / ray.direction.x;
+    let inv_dy = 1.0 / ray.direction.y;
+    let inv_dz = 1.0 / ray.direction.z;
 
     let mut t1 = (box.min.x - ray.origin.x) * inv_dx;
     let mut t2 = (box.max.x - ray.origin.x) * inv_dx;
@@ -337,34 +337,34 @@ fn ray_aabb_hit(ray: Ray, box: AABB) -> bool {
     if t5_val > tmin { tmin = t5_val; }
     if t6_val < tmax { tmax = t6_val; }
 
-    return tmax >= tmin && tmax >= 0.0f32;
+    return tmax >= tmin && tmax >= 0.0;
 }
 
-// Ray-Triangle intersection (Moller-Trumbore)
+# Ray-Triangle intersection (Moller-Trumbore)
 @fast
 fn ray_triangle_moller_trumbore(ray: Ray, v0: Vec3, v1: Vec3, v2: Vec3) -> Vec3 {
-    // returns Vec3(hit_t, u, v) where hit_t < 0 means no hit
+    # returns Vec3(hit_t, u, v) where hit_t < 0 means no hit
     let edge1 = v3_sub(v1, v0);
     let edge2 = v3_sub(v2, v0);
     let h = v3_cross(ray.direction, edge2);
     let a = v3_dot(edge1, h);
-    if a > -0.00001f32 && a < 0.00001f32 {
-        return Vec3 { x: -1.0f32, y: 0.0f32, z: 0.0f32 };
+    if a > -0.00001 && a < 0.00001 {
+        return Vec3 { x: -1.0, y: 0.0, z: 0.0 };
     }
-    let f = 1.0f32 / a;
+    let f = 1.0 / a;
     let s = v3_sub(ray.origin, v0);
     let u = f * v3_dot(s, h);
-    if u < 0.0f32 || u > 1.0f32 {
-        return Vec3 { x: -1.0f32, y: 0.0f32, z: 0.0f32 };
+    if u < 0.0 || u > 1.0 {
+        return Vec3 { x: -1.0, y: 0.0, z: 0.0 };
     }
     let q = v3_cross(s, edge1);
     let v = f * v3_dot(ray.direction, q);
-    if v < 0.0f32 || u + v > 1.0f32 {
-        return Vec3 { x: -1.0f32, y: 0.0f32, z: 0.0f32 };
+    if v < 0.0 || u + v > 1.0 {
+        return Vec3 { x: -1.0, y: 0.0, z: 0.0 };
     }
     let t = f * v3_dot(edge2, q);
-    if t > 0.00001f32 {
+    if t > 0.00001 {
         return Vec3 { x: t, y: u, z: v };
     }
-    return Vec3 { x: -1.0f32, y: 0.0f32, z: 0.0f32 };
+    return Vec3 { x: -1.0, y: 0.0, z: 0.0 };
 }
