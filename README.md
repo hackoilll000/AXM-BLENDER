@@ -1,11 +1,11 @@
-# AXM-BLENDER Studio & Native CAD Engine v7.0
+# AXM-BLENDER Studio & Native CAD Engine v8.0
 
-![AXM-BLENDER Banner](https://img.shields.io/badge/AXM--BLENDER-v7.0--Hyper--Cinema-orange?style=for-the-badge&logo=blender)
+![AXM-BLENDER Banner](https://img.shields.io/badge/AXM--BLENDER-v8.0--Agentic--Vision-orange?style=for-the-badge&logo=blender)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.0%2B-blue?logo=typescript)](https://www.typescriptlang.org/)
 [![Vite](https://img.shields.io/badge/Vite-8.3-purple?logo=vite)](https://vitejs.dev/)
 
-**AXM-BLENDER v7.0 ("Hyper-Cinema Edition")** is a zero-GPU native 3D CAD, TrueType SFNT 3D text/SVG modeling, skeletal LBS & 2-bone IK animation, deterministic rigid-body/cloth/fluid physics, Nishita physical sky (`--sky studio|sun|night`), triplanar PBR mapping, 10k+ instancing + auto-LOD + frustum-culled rendering (`hybrid` / `raster` / `pathtrace`), 2× CAS upscaling, ACES + Dual-Kawase bloom compositor, procedural 44.1 kHz WAV `--auto-sfx` synthesis, motion-vector `--frame-gen`, and 13-tool MCP engine paired with an interactive Three.js sculpting & physics React studio.
+**AXM-BLENDER v8.0 ("Agentic Vision + Live Studio Edition")** is a dual-mode 3D engine designed equally for ultra-fast human interaction and AI agents that can visually and spatially SEE inside the 3D scene. Features multi-pass AI vision (`--pass beauty|annotated|object_id|depth|normal|wireframe`), spatial scene critic (`--inspect-scene`), screen raycasting (`--raycast`), persistent live scene sessions with Undo/Redo and SSE live sync (`/api/live/events`), true hole triangulation for 3D text, high-contrast technical wireframe mode, toggleable floor grid (`--no-grid`), fast raster glass transparency, rich procedural automotive/architectural PBR shaders, and motion-discontinuity clamped frame-gen.
 
 ---
 

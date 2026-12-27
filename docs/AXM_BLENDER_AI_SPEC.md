@@ -1,6 +1,6 @@
-# AXM-BLENDER v7.0 AI Agent & MCP Specification (`docs/AXM_BLENDER_AI_SPEC.md`)
+# AXM-BLENDER v8.0 Agentic Vision & MCP Specification (`docs/AXM_BLENDER_AI_SPEC.md`)
 
-AXM-BLENDER v7.0 provides a headless zero-GPU native CLI (`./axm-blender-cli`) and 13-tool Express MCP API (`mcp/axm_mcp.ts`) for parametric CAD modeling, TrueType SFNT 3D text/SVG extrusion, SDF smooth booleans, skeletal LBS & 2-bone IK rigging, deterministic rigid-body/cloth/3D-voxel-fluid physics, Nishita physical sky (`--sky studio|sun|night`), triplanar PBR mapping, `hybrid`/`raster`/`pathtrace` rendering, 2× CAS upscaling, ACES + Dual-Kawase bloom compositing, procedural 44.1 kHz WAV `--auto-sfx`, motion-vector `--frame-gen`, and verified GLB/STL/OBJ/KINETA/MP4 export.
+AXM-BLENDER v8.0 provides a headless zero-GPU native CLI (`./axm-blender-cli`) and 14-tool persistent live session Express MCP API (`mcp/axm_mcp.ts`) featuring AI "Eyes" (`--pass beauty|annotated|object_id|depth|normal|wireframe`), spatial scene critic (`--inspect-scene`), screen raycasting (`--raycast`), SSE live sync (`/api/live/events`), Undo/Redo history stack, TrueType SFNT 3D hole triangulation, high-contrast wireframe mode, toggleable floor grid (`--no-grid`), raster glass transparency, and rich procedural PBR materials.
 
 ## Headless CLI Commands
 

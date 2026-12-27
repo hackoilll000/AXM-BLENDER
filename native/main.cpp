@@ -4,6 +4,7 @@
 #include "scene_renderer.hpp"
 #include "axm_script.hpp"
 #include "sfx.hpp"
+#include "ai_vision.hpp"
 
 #include <iostream>
 #include <iomanip>
@@ -78,6 +79,20 @@ static Vec3 parse_vec3_csv(const std::string& s, const char* flag) {
         throw std::runtime_error(std::string("Invalid vector for ") + flag + " (expected X,Y,Z)");
     }
     return {vals[0], vals[1], vals[2]};
+}
+
+[[maybe_unused]] static Vec2 parse_vec2_csv(const std::string& s, const char* flag) {
+    std::stringstream ss(s);
+    std::string tok;
+    float vals[2] = {0.0f, 0.0f};
+    int idx = 0;
+    while (std::getline(ss, tok, ',') && idx < 2) {
+        vals[idx++] = std::stof(tok);
+    }
+    if (idx != 2) {
+        throw std::runtime_error(std::string("Invalid 2D vector for ") + flag + " (expected X,Y)");
+    }
+    return {vals[0], vals[1]};
 }
 
 static void print_usage() {

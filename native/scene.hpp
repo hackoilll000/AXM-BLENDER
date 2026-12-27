@@ -117,6 +117,44 @@ inline EvaluatedSurface evaluate_material_texture(const TextureCache* cache, con
     } else if (mat.texture == "noise_bump") {
         float n = tex_detail::fbm_3d(p * 2.0f, 4);
         out.albedo = clamp01(mat.albedo * (0.85f + n * 0.3f));
+    } else if (mat.texture == "city_windows") {
+        float wx = std::fmod(std::fabs(p.x * 2.5f), 1.0f);
+        float wy = std::fmod(std::fabs(p.y * 2.5f), 1.0f);
+        bool is_win = (wx > 0.2f && wx < 0.8f && wy > 0.15f && wy < 0.85f);
+        float lit = tex_detail::hash31(static_cast<int>(std::floor(p.x * 2.5f)), static_cast<int>(std::floor(p.y * 2.5f)), 7);
+        out.albedo = is_win ? (lit > 0.4f ? Vec3(0.95f, 0.92f, 0.75f) : Vec3(0.12f, 0.16f, 0.22f)) : (mat.albedo * 0.3f);
+        out.roughness = is_win ? (lit > 0.4f ? 0.1f : 0.85f) : 0.7f;
+    } else if (mat.texture == "asphalt") {
+        float n = tex_detail::fbm_3d(p * 12.0f, 3);
+        float speck = tex_detail::value_noise_3d(p * 35.0f);
+        out.albedo = clamp01(Vec3(0.15f, 0.16f, 0.18f) * (0.75f + n * 0.35f + (speck - 0.5f) * 0.2f));
+        out.roughness = 0.88f;
+    } else if (mat.texture == "car_paint") {
+        float flake = tex_detail::value_noise_3d(p * 40.0f);
+        out.albedo = clamp01(mat.albedo * (0.9f + flake * 0.2f));
+        out.roughness = 0.12f;
+    } else if (mat.texture == "tech_panel") {
+        float gx = std::fmod(std::fabs(p.x * 3.0f), 1.0f);
+        float gz = std::fmod(std::fabs(p.z * 3.0f), 1.0f);
+        bool groove = (gx < 0.04f || gz < 0.04f);
+        out.albedo = groove ? (mat.albedo * 0.35f) : mat.albedo;
+        out.roughness = groove ? 0.8f : 0.35f;
+    } else if (mat.texture == "brick") {
+        float bx = std::fmod(std::fabs(p.x * 2.0f), 1.0f);
+        float by = std::fmod(std::fabs(p.y * 4.0f), 1.0f);
+        if (static_cast<int>(std::floor(p.y * 4.0f)) & 1) bx = std::fmod(bx + 0.5f, 1.0f);
+        bool mortar = (bx < 0.08f || by < 0.12f);
+        out.albedo = mortar ? Vec3(0.7f, 0.7f, 0.68f) : mat.albedo;
+        out.roughness = mortar ? 0.9f : 0.75f;
+    } else if (mat.texture == "water_ripples") {
+        float wave = std::sin(p.x * 6.0f + p.z * 6.0f + tex_detail::fbm_3d(p, 2) * 3.0f);
+        out.albedo = clamp01(mat.albedo * (0.85f + wave * 0.15f));
+        out.roughness = 0.08f;
+    } else if (mat.texture == "fabric") {
+        float fx = std::sin(p.x * 35.0f);
+        float fz = std::sin(p.z * 35.0f);
+        out.albedo = clamp01(mat.albedo * (0.88f + (fx * fz) * 0.12f));
+        out.roughness = 0.92f;
     }
 
     // Real PNG/JPG/HDR texture map sampling via stb_image cache (UV or seamless triplanar blending)
@@ -321,6 +359,7 @@ struct Scene {
     float duration_sec = 2.0f;
     float floor_y = 0.0f;
     bool show_floor = true;
+    bool show_grid = true;
     Vec3 floor_color{0.11f, 0.12f, 0.15f};
     std::string hdri_env_map;
     SkyMode sky_mode = SkyMode::Studio;
@@ -951,6 +990,7 @@ inline Scene load_scene_from_json(const JsonValue& root, bool run_physics_if_pre
     sc.duration_sec = std::max(0.1f, root.get("duration").as_f(root.get("duration_sec").as_f(2.0f)));
     sc.floor_y = root.get("floor_y").as_f(0.0f);
     sc.show_floor = root.has("show_floor") ? root.get("show_floor").as_b(true) : true;
+    sc.show_grid = root.has("show_grid") ? root.get("show_grid").as_b(true) : true;
     if (root.has("floor_color")) sc.floor_color = scene_io_detail::read_vec3(root.get("floor_color"), sc.floor_color);
     if (root.has("hdri_env_map")) sc.hdri_env_map = root.get("hdri_env_map").as_s("");
     if (root.has("sky")) sc.sky_mode = parse_sky_mode(root.get("sky").as_s("studio"));
