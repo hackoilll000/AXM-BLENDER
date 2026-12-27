@@ -5,6 +5,7 @@
 #include "importers.hpp"
 #include "text_svg.hpp"
 #include "sdf.hpp"
+#include "modifiers_v9.hpp"
 #include <string>
 #include <vector>
 #include <cctype>
@@ -291,6 +292,25 @@ private:
             int min_s = nums.size() > 3 ? static_cast<int>(nums[3]) : 16;
             return make_torus(R, r, maj, min_s);
         }
+        if (name == "screw") {
+            float rad = nums.size() > 0 ? nums[0] : 1.2f;
+            float tr = nums.size() > 1 ? nums[1] : 0.25f;
+            float pitch = nums.size() > 2 ? nums[2] : 1.2f;
+            float turns = nums.size() > 3 ? nums[3] : 2.5f;
+            int steps = nums.size() > 4 ? static_cast<int>(nums[4]) : 48;
+            int psegs = nums.size() > 5 ? static_cast<int>(nums[5]) : 10;
+            return make_screw_profile(rad, tr, pitch, turns, steps, psegs);
+        }
+        if (name == "bezier_tube") {
+            Vec3 p0 = nums.size() >= 3 ? Vec3(nums[0], nums[1], nums[2]) : Vec3(-2, 0, 0);
+            Vec3 p1 = nums.size() >= 6 ? Vec3(nums[3], nums[4], nums[5]) : Vec3(-0.7f, 2.5f, 0);
+            Vec3 p2 = nums.size() >= 9 ? Vec3(nums[6], nums[7], nums[8]) : Vec3(0.7f, -2.5f, 0);
+            Vec3 p3 = nums.size() >= 12 ? Vec3(nums[9], nums[10], nums[11]) : Vec3(2, 0, 0);
+            float rad = nums.size() > 12 ? nums[12] : 0.28f;
+            int steps = nums.size() > 13 ? static_cast<int>(nums[13]) : 24;
+            int segs = nums.size() > 14 ? static_cast<int>(nums[14]) : 12;
+            return make_bezier_tube(p0, p1, p2, p3, rad, steps, segs);
+        }
         throw std::runtime_error("Unknown primitive: " + name);
     }
 
@@ -490,6 +510,65 @@ private:
             if (peek().type == TokType::COMMA) { advance(); oct = static_cast<int>(parse_num()); }
             expect(TokType::RPAREN, "expected ')' after displace_noise");
             return apply_displace_noise(m, sc_n, amp, oct);
+        }
+        if (op == "solidify") {
+            float thick = 0.25f;
+            if (peek().type == TokType::NUMBER) thick = parse_num();
+            expect(TokType::RPAREN, "expected ')' after solidify");
+            return apply_solidify(m, thick);
+        }
+        if (op == "decimate") {
+            float ratio = 0.5f;
+            if (peek().type == TokType::NUMBER) ratio = parse_num();
+            expect(TokType::RPAREN, "expected ')' after decimate");
+            return apply_decimate(m, ratio);
+        }
+        if (op == "voxel_remesh") {
+            int res = 28;
+            if (peek().type == TokType::NUMBER) res = static_cast<int>(parse_num());
+            expect(TokType::RPAREN, "expected ')' after voxel_remesh");
+            return apply_voxel_remesh(m, res);
+        }
+        if (op == "weighted_normals") {
+            expect(TokType::RPAREN, "expected ')' after weighted_normals");
+            return apply_weighted_normals(m);
+        }
+        if (op == "lattice_twist") {
+            float deg = 90.0f;
+            if (peek().type == TokType::NUMBER) deg = parse_num();
+            expect(TokType::RPAREN, "expected ')' after lattice_twist");
+            return apply_lattice_twist(m, deg);
+        }
+        if (op == "lattice_bend") {
+            float deg = 45.0f;
+            if (peek().type == TokType::NUMBER) deg = parse_num();
+            expect(TokType::RPAREN, "expected ')' after lattice_bend");
+            return apply_lattice_bend(m, deg);
+        }
+        if (op == "lattice_taper") {
+            float top_s = 0.45f;
+            if (peek().type == TokType::NUMBER) top_s = parse_num();
+            expect(TokType::RPAREN, "expected ')' after lattice_taper");
+            return apply_lattice_taper(m, top_s);
+        }
+        if (op == "merge_verts") {
+            float eps = 1e-4f;
+            if (peek().type == TokType::NUMBER) eps = parse_num();
+            expect(TokType::RPAREN, "expected ')' after merge_verts");
+            return apply_merge_by_distance(m, eps);
+        }
+        if (op == "extrude_top") {
+            float h = 1.0f, inset = 0.85f;
+            if (peek().type == TokType::NUMBER) h = parse_num();
+            if (peek().type == TokType::COMMA) { advance(); inset = parse_num(); }
+            expect(TokType::RPAREN, "expected ')' after extrude_top");
+            return apply_extrude_top(m, h, inset);
+        }
+        if (op == "uv_pack") {
+            float pad = 0.02f;
+            if (peek().type == TokType::NUMBER) pad = parse_num();
+            expect(TokType::RPAREN, "expected ')' after uv_pack");
+            return apply_uv_pack_atlas(m, pad);
         }
         throw std::runtime_error("Unknown pipe operation: " + op);
     }

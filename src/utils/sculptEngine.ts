@@ -29,6 +29,23 @@ export function createSculptableGeometry(kind: PrimitiveKind, subdivisions: numb
     const radSegs = 16 + level * 10;
     const hSegs = 4 + level * 4;
     geom = new THREE.CylinderGeometry(1.0, 1.0, 2.3, radSegs, hSegs);
+  } else if (kind === 'screw') {
+    const pts: THREE.Vector3[] = [];
+    for (let i = 0; i <= 48; i++) {
+      const u = i / 48;
+      const th = u * Math.PI * 5;
+      pts.push(new THREE.Vector3(Math.cos(th) * 1.15, (u - 0.5) * 2.6, Math.sin(th) * 1.15));
+    }
+    const curve = new THREE.CatmullRomCurve3(pts);
+    geom = new THREE.TubeGeometry(curve, 48 + level * 12, 0.24, 10 + level * 2, false);
+  } else if (kind === 'bezier_tube') {
+    const curve = new THREE.CubicBezierCurve3(
+      new THREE.Vector3(-1.5, -0.5, 0),
+      new THREE.Vector3(-0.6, 1.8, 0.6),
+      new THREE.Vector3(0.6, -1.6, -0.6),
+      new THREE.Vector3(1.5, 0.7, 0),
+    );
+    geom = new THREE.TubeGeometry(curve, 24 + level * 8, 0.26, 12 + level * 2, false);
   } else {
     const radSegs = 16 + level * 10;
     const hSegs = 4 + level * 4;

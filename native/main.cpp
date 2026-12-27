@@ -67,6 +67,27 @@ static RenderEngine parse_engine(const std::string& s) {
     throw std::runtime_error("Invalid --engine '" + s + "'. Use raster, hybrid, or pathtrace");
 }
 
+static std::string pass_mode_name(RenderPass p) {
+    switch (p) {
+        case RenderPass::Annotated: return "annotated";
+        case RenderPass::ObjectID:  return "object_id";
+        case RenderPass::Depth:     return "depth";
+        case RenderPass::Normal:    return "normal";
+        case RenderPass::Wireframe: return "wireframe";
+        default:                    return "beauty";
+    }
+}
+
+static RenderPass parse_pass_mode(const std::string& s) {
+    if (s.empty() || s == "beauty") return RenderPass::Beauty;
+    if (s == "annotated") return RenderPass::Annotated;
+    if (s == "object_id" || s == "id" || s == "cryptomatte") return RenderPass::ObjectID;
+    if (s == "depth") return RenderPass::Depth;
+    if (s == "normal" || s == "normals") return RenderPass::Normal;
+    if (s == "wireframe" || s == "wire") return RenderPass::Wireframe;
+    throw std::runtime_error("Invalid --pass '" + s + "'. Use beauty, annotated, object_id, depth, normal, or wireframe");
+}
+
 static Vec3 parse_vec3_csv(const std::string& s, const char* flag) {
     std::stringstream ss(s);
     std::string tok;
@@ -97,7 +118,7 @@ static Vec3 parse_vec3_csv(const std::string& s, const char* flag) {
 
 static void print_usage() {
     std::cerr
-        << "AXM-BLENDER v7.0 Hyper-Cinema Engine CLI (Tiled V-Buffer Raster / VNDF Hybrid+PT / TrueType / Auto-SFX)\n"
+        << "AXM-BLENDER v9.0 Full Studio + Agentic Vision Engine CLI\n"
         << "Usage:\n"
         << "  axm-blender-cli --scene <file.axmscene|json> [options]\n"
         << "  axm-blender-cli --axm-script <file.axm> [options]\n"
@@ -106,8 +127,15 @@ static void print_usage() {
         << "  axm-blender-cli --benchmark\n"
         << "\nOptions:\n"
         << "  --engine <hybrid|raster|pathtrace>  Select renderer backend (default: pathtrace; hybrid on --preset movie)\n"
+        << "  --pass <beauty|annotated|object_id|depth|normal|wireframe>  Render AI vision / technical pass\n"
+        << "  --aov <csv>                Export AOV PNGs: diffuse,glossy,emission,depth,normal,object_id,motion\n"
+        << "  --inspect-scene            Output JSON spatial report (bounds, screen rect, framing, gap, overlaps)\n"
+        << "  --raycast X,Y              Cast normalized screen ray [0..1] and return hit object/material/point/normal\n"
+        << "  --look-at <object_name>    Render 2x2 annotated contact sheet (Front/Side/Top/Perspective) centered on object\n"
+        << "  --orbit-angles <csv>       Optional 4 azimuth angles (deg) for --look-at contact sheet (e.g. 0,90,180,270)\n"
+        << "  --no-grid                  Disable studio floor grid lines while preserving floor reflections/shadows\n"
         << "  --upscale                  Render internal 50% HDR + A-Trous + 2x CAS edge-aware upscaler\n"
-        << "  --frame-gen <1|2|3>        Motion-vector optical-flow frame interpolation step (default 2 on --preset movie)\n"
+        << "  --frame-gen <1|2|3>        Depth/motion-clamped optical-flow frame interpolation step\n"
         << "  --auto-frame               Auto-frame camera around hero geometry (respects 2.39:1 cinema bars)\n"
         << "  --auto-sfx                 Synthesize deterministic 44.1kHz WAV impact/shatter SFX & mux into MP4\n"
         << "  --sky <studio|sun|night>   Select environment (Studio softbox, Nishita physical sky, or Night stars)\n"
@@ -130,7 +158,7 @@ static void print_usage() {
         << "  --export-obj <path>        Export Wavefront OBJ + MTL (.obj)\n"
         << "  --export-kineta <path>     Export KINETA v1.0 scene JSON (.kineta.json)\n"
         << "  --preview-grid <path>      Render 2x2 4-angle studio PNG (Front/Side/Top/Isometric)\n"
-        << "  --render <path>            Render cinema HDR PNG (ACES Filmic + Dual-Kawase Bloom + FXAA)\n"
+        << "  --render <path> | --out <path>  Render cinema HDR or vision pass PNG\n"
         << "  --thumbnail <path>         Render 2D+3D hybrid thumbnail PNG\n"
         << "  --render-video <path>      Render animated H.264 yuv420p MP4 via pipelined ffmpeg\n"
         << "  --audio <path>             Mux WAV/MP3 audio track into rendered MP4 (-c:a aac)\n"
@@ -367,8 +395,8 @@ static int run_benchmark(const char* argv0) {
     std::cout << std::fixed << std::setprecision(3)
               << "{\n"
               << "  \"success\": true,\n"
-              << "  \"version\": \"7.0\",\n"
-              << "  \"engine_version\": \"7.0\",\n"
+              << "  \"version\": \"9.0\",\n"
+              << "  \"engine_version\": \"9.0\",\n"
               << "  \"binary_bytes\": " << bin_bytes << ",\n"
               << "  \"compute_backend\": \"" << json_escape(gpu.info.backend_name) << "\",\n"
               << "  \"compute_device\": \"" << json_escape(gpu.info.device_name) << "\",\n"
@@ -429,7 +457,129 @@ static int run_scene_mode(Scene& sc, double load_ms,
                           bool sky_set, bool sun_dir_set, bool auto_sfx,
                           float aperture_ovr, float focus_ovr, float shutter_ovr,
                           const ComputeDeviceInfo& dev_info,
-                          double t_total) {
+                          double t_total,
+                          const std::string& pass_mode,
+                          bool inspect_scene_flag,
+                          const std::string& raycast_coord,
+                          const std::string& look_at_target,
+                          const std::string& orbit_angles_csv,
+                          bool no_grid,
+                          const std::string& aov_csv) {
+    if (no_grid) sc.show_grid = false;
+    if (eval_time > 0.0f) sc.evaluate_at_time(eval_time);
+
+    RenderPass active_pass = parse_pass_mode(pass_mode);
+    int rw = custom_size ? width : (movie_preset ? 1920 : 1280);
+    int rh = custom_size ? height : (movie_preset ? 1080 : 720);
+    float aspect = static_cast<float>(rw) / static_cast<float>(std::max(1, rh));
+    Camera cam = make_scene_camera(sc, eval_time, aspect, aperture_ovr, focus_ovr);
+
+    if (inspect_scene_flag) {
+        std::cout << inspect_scene_spatial_json(sc, cam, rw, rh) << "\n";
+        return 0;
+    }
+
+    if (!raycast_coord.empty()) {
+        float nx = 0.5f, ny = 0.5f;
+        std::stringstream ss(raycast_coord);
+        std::string tok;
+        if (std::getline(ss, tok, ',')) nx = std::stof(tok);
+        if (std::getline(ss, tok, ',')) ny = std::stof(tok);
+        std::cout << raycast_screen_json(sc, cam, rw, rh, nx, ny) << "\n";
+        return 0;
+    }
+
+    if (!look_at_target.empty()) {
+        double t_r = now_ms();
+        Vec3 target_pos = sc.scene_bounds.center();
+        Vec3 target_ext = sc.scene_bounds.extent();
+        bool found = false;
+        std::string resolved_name = look_at_target;
+        for (const auto& obj : sc.objects) {
+            if (obj.name == look_at_target) {
+                target_pos = obj.world_bounds.center();
+                target_ext = obj.world_bounds.extent();
+                found = true;
+                break;
+            }
+        }
+        if (!found && !sc.objects.empty()) {
+            target_pos = sc.objects[0].world_bounds.center();
+            target_ext = sc.objects[0].world_bounds.extent();
+            resolved_name = sc.objects[0].name;
+        }
+        float diag = std::max(4.0f, length(target_ext));
+        float dist = diag * 2.15f;
+
+        // Build 2x2 annotated contact sheet (Front, Side, Top, Perspective) WITHOUT mutating sc.camera
+        int tw = std::max(160, rw / 2);
+        int th = std::max(120, rh / 2);
+        float taspect = static_cast<float>(tw) / static_cast<float>(th);
+        struct ViewSpec { std::string label; Vec3 eye; Vec3 up; };
+        ViewSpec views[4] = {
+            {"FRONT",       target_pos + Vec3(0.0f, diag * 0.18f, dist),              {0, 1, 0}},
+            {"SIDE",        target_pos + Vec3(dist, diag * 0.18f, 0.0f),              {0, 1, 0}},
+            {"TOP",         target_pos + Vec3(0.0f, dist * 1.18f, diag * 0.08f),      {0, 0, -1}},
+            {"PERSPECTIVE", target_pos + Vec3(dist * 0.72f, dist * 0.56f, dist * 0.72f), {0, 1, 0}}
+        };
+        if (!orbit_angles_csv.empty()) {
+            std::stringstream oss(orbit_angles_csv);
+            std::string tok;
+            int idx = 0;
+            while (std::getline(oss, tok, ',') && idx < 4) {
+                float deg = std::stof(tok);
+                float rad = deg * (static_cast<float>(PI) / 180.0f);
+                views[idx].label = "ORBIT " + std::to_string(static_cast<int>(deg)) + "DEG";
+                views[idx].eye = target_pos + Vec3(std::sin(rad) * dist, diag * 0.42f, std::cos(rad) * dist);
+                views[idx].up = {0, 1, 0};
+                idx++;
+            }
+        }
+
+        RenderSettings lrs = cfg_tmpl;
+        lrs.width = tw; lrs.height = th;
+        lrs.samples = std::max(1, samples); lrs.max_bounces = bounces;
+        lrs.engine = RenderEngine::Raster;
+        lrs.pass = (active_pass == RenderPass::Annotated || active_pass == RenderPass::Beauty) ? RenderPass::Beauty : active_pass;
+        lrs.upscale_2x = false;
+
+        int full_w = tw * 2, full_h = th * 2;
+        std::vector<uint8_t> canvas(static_cast<size_t>(full_w) * full_h * 3, 18);
+        for (int vi = 0; vi < 4; ++vi) {
+            Camera lcam;
+            lcam.look_at(views[vi].eye, target_pos, views[vi].up, 38.0f, taspect);
+            auto tile = render_scene_rgb(sc, lcam, lrs);
+            if (active_pass == RenderPass::Beauty || active_pass == RenderPass::Annotated) {
+                render_annotated_overlay(tile, tw, th, sc, lcam, found ? resolved_name : "");
+            }
+            int ox = (vi % 2) * tw, oy = (vi / 2) * th;
+            for (int y = 0; y < th; ++y) {
+                std::memcpy(&canvas[(static_cast<size_t>(oy + y) * full_w + ox) * 3],
+                            &tile[static_cast<size_t>(y) * tw * 3],
+                            static_cast<size_t>(tw) * 3);
+            }
+            draw_rect_blend(canvas, full_w, full_h, ox + 8, oy + 8, static_cast<int>(views[vi].label.size()) * 6 + 14, 18, 12, 16, 24, 0.82f);
+            draw_text_rgb(canvas, full_w, full_h, ox + 14, oy + 13, views[vi].label.c_str(), 1, 0, 235, 255);
+        }
+
+        if (!out_render.empty()) {
+            if (!write_png(out_render, full_w, full_h, 3, canvas.data()))
+                throw std::runtime_error("Failed to write look-at contact sheet: " + out_render);
+            verify_written_file(out_render, "Look-at contact sheet");
+        }
+        std::cout << std::fixed << std::setprecision(4)
+                  << "{\"success\":true,\"version\":\"9.0\",\"look_at\":\"" << json_escape(resolved_name)
+                  << "\",\"found\":" << (found ? "true" : "false")
+                  << ",\"target_pos\":[" << target_pos.x << "," << target_pos.y << "," << target_pos.z << "]"
+                  << ",\"width\":" << full_w << ",\"height\":" << full_h
+                  << ",\"render_ms\":" << (now_ms() - t_r);
+        if (!out_render.empty()) {
+            std::cout << ",\"path\":\"" << json_escape(out_render) << "\",\"bytes\":" << file_size(out_render);
+        }
+        std::cout << "}\n";
+        return 0;
+    }
+
     if (custom_fps && fps > 0) sc.fps = fps;
     if (sky_set) sc.sky_mode = cfg_tmpl.sky_mode;
     if (sun_dir_set) sc.sun_dir = normalize(cfg_tmpl.sun_dir);
@@ -481,11 +631,12 @@ static int run_scene_mode(Scene& sc, double load_ms,
     out << std::fixed << std::setprecision(4);
     out << "{\n"
         << "  \"success\": true,\n"
-        << "  \"version\": \"7.0\",\n"
-        << "  \"engine_version\": \"7.0\",\n"
+        << "  \"version\": \"9.0\",\n"
+        << "  \"engine_version\": \"9.0\",\n"
         << "  \"mode\": \"scene\",\n"
         << "  \"scene_name\": \"" << json_escape(sc.name) << "\",\n"
         << "  \"engine\": \"" << engine_name(cfg_tmpl.engine) << "\",\n"
+        << "  \"pass\": \"" << pass_mode_name(active_pass) << "\",\n"
         << "  \"sky\": \"" << sky_mode_name(sc.sky_mode) << "\",\n"
         << "  \"upscale_2x\": " << (cfg_tmpl.upscale_2x ? "true" : "false") << ",\n"
         << "  \"frame_gen\": " << cfg_tmpl.frame_gen << ",\n"
@@ -585,24 +736,54 @@ static int run_scene_mode(Scene& sc, double load_ms,
     }
     if (!out_render.empty()) {
         double t_r = now_ms();
-        int rw = custom_size ? width : (movie_preset ? 1920 : 1280);
-        int rh = custom_size ? height : (movie_preset ? 1080 : 720);
         RenderSettings rs = cfg_tmpl;
         rs.width = rw;
         rs.height = rh;
         rs.samples = samples;
         rs.max_bounces = bounces;
+        rs.pass = active_pass;
+        if (active_pass == RenderPass::Annotated || active_pass == RenderPass::ObjectID ||
+            active_pass == RenderPass::Depth || active_pass == RenderPass::Normal ||
+            active_pass == RenderPass::Wireframe) {
+            if (rs.engine == RenderEngine::PathTrace) rs.engine = RenderEngine::Raster;
+        }
         RenderStats rstats{};
         auto rgb = render_scene_cinema_rgb(sc, eval_time, rs, aperture_ovr, focus_ovr, shutter_ovr, nullptr, &rstats);
+        if (active_pass == RenderPass::Annotated) {
+            Camera acam = make_scene_camera(sc, eval_time, static_cast<float>(rw) / static_cast<float>(std::max(1, rh)), aperture_ovr, focus_ovr);
+            render_annotated_overlay(rgb, rw, rh, sc, acam);
+        }
         if (!write_png(out_render, rw, rh, 3, rgb.data()))
             throw std::runtime_error("Failed to write scene render PNG: " + out_render);
         verify_written_file(out_render, "Scene render PNG");
         out << ",\n  \"render\": {\"path\": \"" << json_escape(out_render) << "\", \"width\": " << rw
             << ", \"height\": " << rh << ", \"bytes\": " << file_size(out_render)
+            << ", \"pass\": \"" << pass_mode_name(active_pass) << "\""
+            << ", \"show_grid\": " << (sc.show_grid ? "true" : "false")
             << ", \"samples\": " << samples << ", \"denoised\": " << (rs.denoise ? "true" : "false")
             << ", \"visible_draw_items\": " << rstats.visible_draw_items
             << ", \"culled_draw_items\": " << rstats.culled_draw_items
             << ", \"render_ms\": " << (now_ms() - t_r) << "}";
+        if (active_pass == RenderPass::ObjectID) {
+            out << ",\n  \"legend\": " << object_id_legend_json(sc);
+        }
+    }
+    if (!aov_csv.empty()) {
+        RenderSettings ars = cfg_tmpl;
+        ars.width = rw;
+        ars.height = rh;
+        std::string prefix = "outputs/aov";
+        if (!out_render.empty()) {
+            size_t dot = out_render.find_last_of('.');
+            prefix = (dot != std::string::npos) ? out_render.substr(0, dot) : out_render;
+        }
+        auto aov_files = export_scene_aovs(sc, eval_time, ars, aov_csv, prefix);
+        out << ",\n  \"aovs\": [";
+        for (size_t ai = 0; ai < aov_files.size(); ++ai) {
+            if (ai) out << ", ";
+            out << "\"" << json_escape(aov_files[ai]) << "\"";
+        }
+        out << "]";
     }
     if (!out_video.empty()) {
         double t_r = now_ms();
@@ -691,12 +872,19 @@ int main(int argc, char** argv) {
     std::string events_json, audio_path;
     std::string preset = "youtube";
     std::string title = "AXM-BLENDER 3D";
-    std::string subtitle = "ZERO-GPU STUDIO ENGINE";
-    std::string badge = "V7.0";
+    std::string subtitle = "AGENTIC VISION STUDIO";
+    std::string badge = "V9.0";
 
     int width = 320, height = 240, samples = 8, bounces = 4, frames = 48, fps = 24;
     bool custom_size = false, custom_fps = false, custom_frames = false;
     float aperture_ovr = -1.0f, focus_ovr = -1.0f, shutter_ovr = -1.0f;
+    std::string pass_mode;
+    std::string aov_csv;
+    bool inspect_scene_flag = false;
+    std::string raycast_coord;
+    std::string look_at_target;
+    std::string orbit_angles_csv;
+    bool no_grid = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -738,6 +926,13 @@ int main(int argc, char** argv) {
             else if (arg == "--shutter") shutter_ovr = std::max(0.0f, std::stof(need("--shutter")));
             else if (arg == "--no-denoise") do_denoise = false;
             else if (arg == "--denoise") do_denoise = true;
+            else if (arg == "--pass") pass_mode = need("--pass");
+            else if (arg == "--aov") aov_csv = need("--aov");
+            else if (arg == "--inspect-scene") inspect_scene_flag = true;
+            else if (arg == "--raycast") raycast_coord = need("--raycast");
+            else if (arg == "--look-at") look_at_target = need("--look-at");
+            else if (arg == "--orbit-angles") orbit_angles_csv = need("--orbit-angles");
+            else if (arg == "--no-grid") no_grid = true;
             else if (arg == "--wireframe") wireframe = true;
             else if (arg == "--benchmark") do_benchmark = true;
             else if (arg == "--export-glb") out_glb = need("--export-glb");
@@ -745,7 +940,7 @@ int main(int argc, char** argv) {
             else if (arg == "--export-obj") out_obj = need("--export-obj");
             else if (arg == "--export-kineta") out_kineta = need("--export-kineta");
             else if (arg == "--preview-grid") out_preview = need("--preview-grid");
-            else if (arg == "--render") out_render = need("--render");
+            else if (arg == "--render" || arg == "--out") out_render = need(arg == "--out" ? "--out" : "--render");
             else if (arg == "--thumbnail") out_thumb = need("--thumbnail");
             else if (arg == "--render-video") out_video = need("--render-video");
             else if (arg == "--preset") preset = need("--preset");
@@ -774,6 +969,7 @@ int main(int argc, char** argv) {
 
     RenderSettings cfg_tmpl;
     cfg_tmpl.wireframe = wireframe;
+    cfg_tmpl.pass = pass_mode.empty() ? RenderPass::Beauty : parse_pass_mode(pass_mode);
     cfg_tmpl.denoise = do_denoise;
     cfg_tmpl.exposure = 1.0f;
     cfg_tmpl.engine = engine;
@@ -808,7 +1004,8 @@ int main(int argc, char** argv) {
                                       events_json, audio_path, width, height, custom_size, samples, bounces,
                                       frames, fps, custom_fps, custom_frames, cfg_tmpl, movie_preset,
                                       sky_set, sun_dir_set, auto_sfx,
-                                      aperture_ovr, focus_ovr, shutter_ovr, gpu.info, t_total);
+                                      aperture_ovr, focus_ovr, shutter_ovr, gpu.info, t_total,
+                                      pass_mode, inspect_scene_flag, raycast_coord, look_at_target, orbit_angles_csv, no_grid, aov_csv);
             }
             pipe_src = sres.payload;
         }
@@ -821,7 +1018,8 @@ int main(int argc, char** argv) {
                                   events_json, audio_path, width, height, custom_size, samples, bounces,
                                   frames, fps, custom_fps, custom_frames, cfg_tmpl, movie_preset,
                                   sky_set, sun_dir_set, auto_sfx,
-                                  aperture_ovr, focus_ovr, shutter_ovr, gpu.info, t_total);
+                                  aperture_ovr, focus_ovr, shutter_ovr, gpu.info, t_total,
+                                  pass_mode, inspect_scene_flag, raycast_coord, look_at_target, orbit_angles_csv, no_grid, aov_csv);
         }
 
         Mesh m;
@@ -850,8 +1048,8 @@ int main(int argc, char** argv) {
         out << std::fixed << std::setprecision(4);
         out << "{\n"
             << "  \"success\": true,\n"
-            << "  \"version\": \"7.0\",\n"
-            << "  \"engine_version\": \"7.0\",\n"
+            << "  \"version\": \"9.0\",\n"
+            << "  \"engine_version\": \"9.0\",\n"
             << "  \"engine\": \"" << engine_name(engine) << "\",\n"
             << "  \"backend\": \"" << json_escape(gpu.info.backend_name) << "\",\n"
             << "  \"vulkan_software_skipped\": " << (gpu.info.vulkan_software_skipped ? "true" : "false") << ",\n"

@@ -69,6 +69,22 @@ inline Camera make_scene_camera(const Scene& sc, float t_sec, float aspect,
     Vec3 eye = sc.camera.anim.eye.evaluate(t_sec, sc.camera.eye);
     Vec3 tgt = sc.camera.anim.target.evaluate(t_sec, sc.camera.target);
     float fov = sc.camera.anim.fov.evaluate(t_sec, sc.camera.fov_deg);
+    std::string active_track = sc.camera.track_to;
+    // v9.0 Multi-Camera Timeline Switcher
+    for (const auto& cut : sc.camera.cuts) {
+        if (t_sec + 1e-4f >= cut.t_sec) {
+            eye = cut.eye;
+            tgt = cut.target;
+            fov = cut.fov_deg;
+            active_track = cut.track_to;
+        }
+    }
+    if (!active_track.empty()) {
+        auto it = sc.name_to_idx.find(active_track);
+        if (it != sc.name_to_idx.end() && it->second >= 0 && it->second < static_cast<int>(sc.objects.size())) {
+            tgt = sc.objects[it->second].world_bounds.center();
+        }
+    }
     float ap = (override_aperture >= 0.0f) ? override_aperture : sc.camera.aperture;
     float fd = (override_focus > 0.0f) ? override_focus : sc.camera.focus_distance;
     Camera cam;
@@ -555,7 +571,7 @@ inline Vec3 shade_scene_surface_path(const Ray& primary_ray, const SceneHit& fir
                 float gx = std::fabs(std::fmod(std::fabs(p.x) + grid_step * 0.5f, grid_step) - grid_step * 0.5f);
                 float gz = std::fabs(std::fmod(std::fabs(p.z) + grid_step * 0.5f, grid_step) - grid_step * 0.5f);
                 float dist_fade = std::exp(-length(Vec3(p.x, 0, p.z)) / std::max(25.0f, grid_step * 18.0f));
-                bool on_line = (gx < grid_step * 0.02f || gz < grid_step * 0.02f);
+                bool on_line = sc.show_grid && (gx < grid_step * 0.02f || gz < grid_step * 0.02f);
                 Vec3 floor_alb = on_line ? (sc.floor_color * 1.65f + Vec3(0.05f, 0.06f, 0.08f)) : sc.floor_color;
                 floor_alb = lerp(sc.floor_color * 0.55f, floor_alb, dist_fade);
                 Vec3 direct = eval_direct_lights(sc, sl, p, n, -r.dir, floor_alb, 0.0f, 0.65f, 0.0f, 0.0f, {0, 0, 0}, true, rng);
@@ -694,7 +710,7 @@ inline Vec3 trace_scene_path(Ray r, const Scene& sc, const SceneSlice& sl, int m
         float gx = std::fabs(std::fmod(std::fabs(p.x) + grid_step * 0.5f, grid_step) - grid_step * 0.5f);
         float gz = std::fabs(std::fmod(std::fabs(p.z) + grid_step * 0.5f, grid_step) - grid_step * 0.5f);
         float dist_fade = std::exp(-length(Vec3(p.x, 0, p.z)) / std::max(25.0f, grid_step * 18.0f));
-        bool on_line = (gx < grid_step * 0.02f || gz < grid_step * 0.02f);
+        bool on_line = sc.show_grid && (gx < grid_step * 0.02f || gz < grid_step * 0.02f);
         Vec3 floor_alb = on_line ? (sc.floor_color * 1.65f + Vec3(0.05f, 0.06f, 0.08f)) : sc.floor_color;
         floor_alb = lerp(sc.floor_color * 0.55f, floor_alb, dist_fade);
 
@@ -1033,13 +1049,15 @@ inline void render_scene_raster_or_hybrid(const Scene& sc, const SceneSlice& sl,
                                           std::vector<Vec2>* out_mv_px = nullptr,
                                           const TemporalHistory* prev_hist = nullptr,
                                           RenderStats* stats = nullptr,
-                                          raster_detail::ShadowCache* shadow_cache = nullptr) {
+                                          raster_detail::ShadowCache* shadow_cache = nullptr,
+                                          std::vector<int32_t>* out_obj_id = nullptr) {
     size_t npix = static_cast<size_t>(w) * h;
     out_hdr.resize(npix);
     out_gnorm.resize(npix);
     out_gdepth.resize(npix);
     out_galb.resize(npix);
     if (out_mv_px) out_mv_px->assign(npix, {0.0f, 0.0f});
+    if (out_obj_id) out_obj_id->assign(npix, -1);
 
     raster_detail::GBuffer gb;
     gb.w = w; gb.h = h;
@@ -1056,20 +1074,31 @@ inline void render_scene_raster_or_hybrid(const Scene& sc, const SceneSlice& sl,
     std::vector<int32_t> gb_tri(npix, 0);
     std::vector<float> gb_w0(npix, 0.0f);
     std::vector<float> gb_w1(npix, 0.0f);
+    bool wire_mode = cfg.wireframe || (cfg.pass == RenderPass::Wireframe);
+    std::vector<float> gb_edge_px(wire_mode ? npix : 0, 1e9f);
 
     Frustum frustum = sl.cam.get_frustum(0.05f, 5000.0f);
     std::vector<raster_detail::DrawItem> items;
+    std::vector<raster_detail::DrawItem> trans_items;
     items.reserve(sc.objects.size() + sl.instances.size());
 
     int culled = 0;
     int lod_cnt[3] = {0, 0, 0};
+
+    auto push_draw_item = [&](int oid, int inst_i, int lod, const Mat4& wm, const Mat4& inv_m) {
+        const Material& m = sc.objects[oid].mesh.mat;
+        bool is_trans = (cfg.engine == RenderEngine::Raster) && !wire_mode &&
+                        (m.transmission > 0.05f || m.opacity < 0.99f);
+        if (is_trans) trans_items.push_back({oid, inst_i, lod, wm, inv_m});
+        else items.push_back({oid, inst_i, lod, wm, inv_m});
+    };
 
     for (size_t i = 0; i < sc.objects.size(); ++i) {
         if (!sl.cur_visible[i] || sc.objects[i].mesh.tris.empty()) continue;
         if (!frustum.intersects_aabb(sl.world_bounds[i])) { culled++; continue; }
         int lod = pick_distance_lod(sc.objects[i], sl.world_bounds[i], sl.cam.origin);
         lod_cnt[lod]++;
-        items.push_back({static_cast<int>(i), -1, lod, sl.world_mats[i], sl.inv_world_mats[i]});
+        push_draw_item(static_cast<int>(i), -1, lod, sl.world_mats[i], sl.inv_world_mats[i]);
     }
     for (size_t ii = 0; ii < sl.instances.size(); ++ii) {
         const auto& inst = sl.instances[ii];
@@ -1079,7 +1108,7 @@ inline void render_scene_raster_or_hybrid(const Scene& sc, const SceneSlice& sl,
         if (!frustum.intersects_aabb(inst.world_bounds)) { culled++; continue; }
         int lod = pick_distance_lod(mobj, inst.world_bounds, sl.cam.origin);
         lod_cnt[lod]++;
-        items.push_back({inst.master_obj_idx, static_cast<int>(ii), lod, inst.world_mat, inst.inv_world_mat});
+        push_draw_item(inst.master_obj_idx, static_cast<int>(ii), lod, inst.world_mat, inst.inv_world_mat);
     }
 
     if (stats) {
@@ -1251,6 +1280,18 @@ inline void render_scene_raster_or_hybrid(const Scene& sc, const SceneSlice& sl,
                                 gb_tri[pidx] = st.tri_idx;
                                 gb_w0[pidx] = w0;
                                 gb_w1[pidx] = w1;
+                                if (wire_mode) {
+                                    float w2 = 1.0f - w0 - w1;
+                                    // True pixel-space distance to each triangle edge
+                                    float l01 = std::hypot(st.sx[1] - st.sx[0], st.sy[1] - st.sy[0]);
+                                    float l12 = std::hypot(st.sx[2] - st.sx[1], st.sy[2] - st.sy[1]);
+                                    float l20 = std::hypot(st.sx[0] - st.sx[2], st.sy[0] - st.sy[2]);
+                                    float abs_a = std::fabs(st.area);
+                                    float d01 = (l01 > 1e-3f) ? (std::fabs(w2) * abs_a / l01) : 1e9f;
+                                    float d12 = (l12 > 1e-3f) ? (std::fabs(w0) * abs_a / l12) : 1e9f;
+                                    float d20 = (l20 > 1e-3f) ? (std::fabs(w1) * abs_a / l20) : 1e9f;
+                                    gb_edge_px[pidx] = std::min({d01, d12, d20});
+                                }
                             }
                         }
                         w0 += dw0_dx;
@@ -1420,11 +1461,12 @@ inline void render_scene_raster_or_hybrid(const Scene& sc, const SceneSlice& sl,
 
             Vec3 pixel_col(0, 0, 0);
             if (oid == -1) {
-                Vec3 env = eval_env_fast(r.dir);
+                Vec3 env = wire_mode ? Vec3(0.022f, 0.028f, 0.042f) : eval_env_fast(r.dir);
                 pixel_col = env;
                 out_gnorm[pidx] = -r.dir;
                 out_gdepth[pidx] = 500.0f;
                 out_galb[pidx] = clamp01(env);
+                if (out_obj_id) (*out_obj_id)[pidx] = -1;
             } else if (oid == -2) {
                     Vec3 p = r.origin + r.dir * floor_t;
                     Vec3 n(0, 1, 0);
@@ -1433,11 +1475,18 @@ inline void render_scene_raster_or_hybrid(const Scene& sc, const SceneSlice& sl,
                     float gx = std::fabs(fx - std::round(fx));
                     float gz = std::fabs(fz - std::round(fz));
                     float dist_fade = 1.0f / (1.0f + (p.x * p.x + p.z * p.z) * floor_inv_fade_d2);
-                    bool on_line = (gx < 0.02f || gz < 0.02f);
+                    bool on_line = sc.show_grid && (gx < 0.02f || gz < 0.02f);
                     Vec3 floor_alb = on_line ? (sc.floor_color * 1.65f + Vec3(0.05f, 0.06f, 0.08f)) : sc.floor_color;
                     floor_alb = lerp(sc.floor_color * 0.55f, floor_alb, dist_fade);
 
-                    if (is_hybrid) {
+                    if (wire_mode) {
+                        Vec3 base_f(0.028f, 0.036f, 0.052f);
+                        pixel_col = on_line ? lerp(base_f, Vec3(0.10f, 0.36f, 0.48f), dist_fade) : base_f;
+                    } else if (sc.floor_shadow_catcher) {
+                        float sh = raster_detail::sample_shadow_pcf(sm, p);
+                        Vec3 bg = eval_env_fast(r.dir);
+                        pixel_col = bg * lerp(0.18f, 1.0f, sh);
+                    } else if (is_hybrid) {
                         pixel_col = eval_direct_lights(sc, sl, p, n, -r.dir, floor_alb, 0.0f, 0.65f, 0.0f, 0.0f, {0, 0, 0}, true, rng);
                         pixel_col += eval_env_fast(n) * floor_alb * 0.25f;
                     } else {
@@ -1452,6 +1501,7 @@ inline void render_scene_raster_or_hybrid(const Scene& sc, const SceneSlice& sl,
                     out_gnorm[pidx] = n;
                     out_gdepth[pidx] = closest_t;
                     out_galb[pidx] = floor_alb;
+                    if (out_obj_id) (*out_obj_id)[pidx] = -2;
                 } else {
                     const SceneObject& obj = sc.objects[oid];
                     const Material& mat = obj.mesh.mat;
@@ -1465,8 +1515,19 @@ inline void render_scene_raster_or_hybrid(const Scene& sc, const SceneSlice& sl,
                     out_gnorm[pidx] = n;
                     out_gdepth[pidx] = closest_t;
                     out_galb[pidx] = surf.albedo;
+                    if (out_obj_id) (*out_obj_id)[pidx] = oid;
 
-                    if (is_hybrid) {
+                    if (wire_mode) {
+                        // High-contrast technical wireframe: dark charcoal hidden-line surface + crisp cyan/white edge lines
+                        Vec3 key_l = normalize(Vec3(0.55f, 0.72f, 0.42f));
+                        float ndl = std::max(0.0f, dot(n, key_l));
+                        float fres = std::pow(1.0f - std::max(0.0f, dot(n, v)), 3.0f);
+                        Vec3 base_col = Vec3(0.045f, 0.058f, 0.082f) * (0.45f + 0.85f * ndl) + Vec3(0.02f, 0.08f, 0.14f) * fres;
+                        float epx = gb_edge_px[pidx];
+                        float line_aa = std::clamp(1.0f - (epx - 0.55f) / 0.85f, 0.0f, 1.0f);
+                        Vec3 edge_col = lerp(Vec3(0.10f, 0.88f, 1.0f), Vec3(0.94f, 0.99f, 1.0f), std::clamp(1.0f - epx, 0.0f, 1.0f));
+                        pixel_col = lerp(base_col, edge_col, line_aa);
+                    } else if (is_hybrid) {
                         SceneHit sh;
                         sh.hit = true;
                         sh.t = closest_t;
@@ -1556,6 +1617,22 @@ inline void render_scene_raster_or_hybrid(const Scene& sc, const SceneSlice& sl,
                         Vec3 refl_dir = reflect(-v, n);
                         Vec3 ibl_diff = eval_env_fast(n) * (1.0f - mat.metallic) * surf.albedo * 0.45f;
                         Vec3 ibl_spec = eval_env_fast(refl_dir) * F_view * (1.0f - rough * 0.7f);
+                        // v9.0 Principled BSDF: Clearcoat (+ clearcoat_roughness), Sheen, Anisotropy
+                        if (mat.clearcoat > 0.01f) {
+                            float cc_r = std::clamp(mat.clearcoat_roughness, 0.02f, 1.0f);
+                            float cc_f = 0.04f + 0.96f * std::pow(1.0f - std::max(0.0f, dot(n, v)), 5.0f);
+                            surf_rad += eval_env_fast(refl_dir) * (mat.clearcoat * cc_f * (1.0f - cc_r * 0.75f));
+                        }
+                        if (mat.sheen > 0.01f) {
+                            float sheen_f = std::pow(1.0f - std::max(0.0f, dot(n, v)), 3.0f);
+                            surf_rad += surf.albedo * (mat.sheen * sheen_f * 0.65f);
+                        }
+                        if (mat.anisotropy > 0.01f) {
+                            Vec3 tang = normalize(cross(std::fabs(n.y) < 0.9f ? Vec3(0, 1, 0) : Vec3(1, 0, 0), n));
+                            float ndt = std::fabs(dot(tang, refl_dir));
+                            float streak = std::pow(1.0f - ndt, 4.0f) * mat.anisotropy * (1.0f - rough * 0.6f);
+                            surf_rad += eval_env_fast(refl_dir) * (streak * 0.45f);
+                        }
                         if (mat.transmission > 0.05f) {
                             float eta = 1.0f / std::max(1.01f, mat.ior);
                             float cos_i = std::clamp(-dot(r.dir, n), 0.0f, 1.0f);
@@ -1588,8 +1665,8 @@ inline void render_scene_raster_or_hybrid(const Scene& sc, const SceneSlice& sl,
         if (any_ssr) hdr_pre_ssr = out_hdr;
     }
 
-    bool has_fog_or_fluid = sc.fog.enabled || (sc.fluid.enabled && !sl.cur_fluid.density.empty());
-    bool has_particles = !sl.particles.empty();
+    bool has_fog_or_fluid = !wire_mode && (sc.fog.enabled || (sc.fluid.enabled && !sl.cur_fluid.density.empty()));
+    bool has_particles = !wire_mode && !sl.particles.empty();
     if (!hdr_pre_ssr.empty() || has_fog_or_fluid || has_particles) {
         #pragma omp parallel for schedule(static)
         for (int py = 0; py < h; ++py) {
@@ -1653,6 +1730,147 @@ inline void render_scene_raster_or_hybrid(const Scene& sc, const SceneSlice& sl,
                 if (!is_finite(col)) col = {0, 0, 0};
                 out_hdr[pidx] = {std::min(col.x, 16.0f), std::min(col.y, 16.0f), std::min(col.z, 16.0f)};
             }
+        }
+    }
+
+    // Pass 3: Two-Pass Transparent & Refractive Glass Rendering (Raster mode, sorted back-to-front)
+    if (!trans_items.empty()) {
+        std::sort(trans_items.begin(), trans_items.end(), [&](const raster_detail::DrawItem& a, const raster_detail::DrawItem& b) {
+            Vec3 ca = a.world_mat.transform_point(sc.objects[a.oid].mesh.bounds.center());
+            Vec3 cb = b.world_mat.transform_point(sc.objects[b.oid].mesh.bounds.center());
+            return length_sq(ca - sl.cam.origin) > length_sq(cb - sl.cam.origin);
+        });
+        std::vector<Vec3> bg_hdr = out_hdr;
+        for (const auto& it : trans_items) {
+            const SceneObject& obj = sc.objects[it.oid];
+            const Material& mat = obj.mesh.mat;
+            const Mesh& m = obj.get_lod_mesh(it.lod);
+            const BVH& bl = obj.get_lod_blas(it.lod);
+            bool has_uv = (m.uvs.size() == m.verts.size());
+            bool has_sn = (bl.smooth_normals.size() == m.tris.size() * 3);
+
+            std::vector<Vec3> wps(m.verts.size()), cps(m.verts.size());
+            std::vector<float> sx(m.verts.size()), sy(m.verts.size()), iz(m.verts.size());
+            for (size_t vi = 0; vi < m.verts.size(); ++vi) {
+                Vec3 wp = it.world_mat.transform_point(m.verts[vi]);
+                wps[vi] = wp;
+                Vec3 rel = wp - sl.cam.origin;
+                Vec3 cp{dot(rel, sl.cam.right), dot(rel, sl.cam.cam_up), dot(rel, sl.cam.fwd)};
+                cps[vi] = cp;
+                if (cp.z > 0.06f) {
+                    raster_detail::project_cam_pt(sl.cam, w, h, cp, sx[vi], sy[vi]);
+                    iz[vi] = 1.0f / cp.z;
+                }
+            }
+
+            float ior = std::max(1.01f, mat.ior);
+            float trans_amt = std::clamp(std::max(mat.transmission, 1.0f - mat.opacity), 0.0f, 1.0f);
+            float r0 = (1.0f - ior) / (1.0f + ior); r0 *= r0;
+            float rough = std::clamp(mat.roughness, 0.04f, 1.0f);
+            float alpha = rough * rough;
+            std::vector<float> local_z(npix, 1e9f);
+
+            for (size_t ti = 0; ti < m.tris.size(); ++ti) {
+                const auto& tr = m.tris[ti];
+                if (cps[tr[0]].z <= 0.06f || cps[tr[1]].z <= 0.06f || cps[tr[2]].z <= 0.06f) continue;
+                Vec3 e1 = wps[tr[1]] - wps[tr[0]];
+                Vec3 e2 = wps[tr[2]] - wps[tr[0]];
+                Vec3 fn_raw = cross(e1, e2);
+                if (dot(fn_raw, wps[tr[0]] - sl.cam.origin) >= 0.0f) continue; // front faces only for clean single-layer glass
+                float area = (sx[tr[1]] - sx[tr[0]]) * (sy[tr[2]] - sy[tr[0]]) -
+                             (sy[tr[1]] - sy[tr[0]]) * (sx[tr[2]] - sx[tr[0]]);
+                if (std::fabs(area) < 1e-4f) continue;
+                int mx0 = std::max(0, static_cast<int>(std::floor(std::min({sx[tr[0]], sx[tr[1]], sx[tr[2]]}))));
+                int mx1 = std::min(w - 1, static_cast<int>(std::ceil(std::max({sx[tr[0]], sx[tr[1]], sx[tr[2]]}))));
+                int my0 = std::max(0, static_cast<int>(std::floor(std::min({sy[tr[0]], sy[tr[1]], sy[tr[2]]}))));
+                int my1 = std::min(h - 1, static_cast<int>(std::ceil(std::max({sy[tr[0]], sy[tr[1]], sy[tr[2]]}))));
+                if (mx0 > mx1 || my0 > my1) continue;
+
+                float inv_a = 1.0f / area;
+                Vec3 fn = normalize(fn_raw);
+                Vec3 wn0 = has_sn ? it.inv_mat.transform_normal_from_inv(bl.smooth_normals[ti * 3 + 0]) : fn;
+                Vec3 wn1 = has_sn ? it.inv_mat.transform_normal_from_inv(bl.smooth_normals[ti * 3 + 1]) : fn;
+                Vec3 wn2 = has_sn ? it.inv_mat.transform_normal_from_inv(bl.smooth_normals[ti * 3 + 2]) : fn;
+
+                for (int py = my0; py <= my1; ++py) {
+                    float cy = py + 0.5f;
+                    size_t row = static_cast<size_t>(py) * w;
+                    for (int px = mx0; px <= mx1; ++px) {
+                        float cx = px + 0.5f;
+                        float w0 = ((sx[tr[1]] - cx) * (sy[tr[2]] - cy) - (sy[tr[1]] - cy) * (sx[tr[2]] - cx)) * inv_a;
+                        float w1 = ((sx[tr[2]] - cx) * (sy[tr[0]] - cy) - (sy[tr[2]] - cy) * (sx[tr[0]] - cx)) * inv_a;
+                        if (w0 < -1e-4f || w1 < -1e-4f || (w0 + w1) > 1.0001f) continue;
+                        float izp = iz[tr[2]] + w0 * (iz[tr[0]] - iz[tr[2]]) + w1 * (iz[tr[1]] - iz[tr[2]]);
+                        if (izp <= 1e-6f) continue;
+                        float z_cam = 1.0f / izp;
+                        size_t pidx = row + px;
+                        if (z_cam >= gb.z_cam[pidx] || z_cam >= local_z[pidx]) continue;
+                        local_z[pidx] = z_cam;
+
+                        float bw0 = w0 * iz[tr[0]] * z_cam;
+                        float bw1 = w1 * iz[tr[1]] * z_cam;
+                        float bw2 = 1.0f - bw0 - bw1;
+                        Vec3 wp = wps[tr[0]] * bw0 + wps[tr[1]] * bw1 + wps[tr[2]] * bw2;
+                        Vec3 n = normalize(wn0 * bw0 + wn1 * bw1 + wn2 * bw2);
+                        Vec3 lp = m.verts[tr[0]] * bw0 + m.verts[tr[1]] * bw1 + m.verts[tr[2]] * bw2;
+                        Vec2 uv = has_uv ? Vec2{m.uvs[tr[0]].x * bw0 + m.uvs[tr[1]].x * bw1 + m.uvs[tr[2]].x * bw2,
+                                                m.uvs[tr[0]].y * bw0 + m.uvs[tr[1]].y * bw1 + m.uvs[tr[2]].y * bw2}
+                                         : Vec2{0.5f, 0.5f};
+                        EvaluatedSurface surf = evaluate_material_texture(&sc.tex_cache, mat, lp, uv, n);
+                        n = surf.normal;
+                        Vec3 v = normalize(sl.cam.origin - wp);
+                        if (dot(n, v) < 0.0f) n = -n;
+                        float ndv = std::clamp(dot(n, v), 0.001f, 1.0f);
+                        float fres = r0 + (1.0f - r0) * std::pow(1.0f - ndv, 4.0f);
+
+                        // Refract background sample with screen-space normal distortion
+                        float refr_px = (ior - 1.0f) * 18.0f * (1.0f - ndv * 0.45f) * mat.transmission;
+                        Vec3 n_cam{dot(n, sl.cam.right), dot(n, sl.cam.cam_up), dot(n, sl.cam.fwd)};
+                        int rx = std::clamp(static_cast<int>(px - n_cam.x * refr_px), 0, w - 1);
+                        int ry = std::clamp(static_cast<int>(py + n_cam.y * refr_px), 0, h - 1);
+                        Vec3 bg_col = bg_hdr[static_cast<size_t>(ry) * w + rx];
+                        Vec3 tint = lerp(Vec3(1.0f, 1.0f, 1.0f), surf.albedo, 0.55f);
+                        Vec3 refr_col = bg_col * tint;
+
+                        Vec3 refl_col = eval_env_fast(reflect(-v, n)) * (0.9f + 0.3f * mat.clearcoat);
+                        Vec3 spec_col(0, 0, 0);
+                        Vec3 ldir = normalize(Vec3(0.55f, 0.72f, 0.42f));
+                        if (!sc.lights.empty()) {
+                            for (const auto& l : sc.lights) {
+                                if (l.type == LightType::StudioHDRI) continue;
+                                Vec3 ld = (l.type == LightType::Sun) ? normalize(-l.direction) : normalize(l.position - wp);
+                                Vec3 lrad = l.color * (l.type == LightType::Sun ? l.intensity : (l.intensity / std::max(1.0f, length_sq(l.position - wp) * 0.0022f)));
+                                float ndl = std::max(0.0f, dot(n, ld));
+                                if (ndl > 0.0f) {
+                                    Vec3 hv = normalize(v + ld);
+                                    float D = ggx_d(std::max(0.0f, dot(n, hv)), alpha);
+                                    float k = ((rough + 1.0f) * (rough + 1.0f)) * 0.125f;
+                                    float G = smith_g1(ndv, k) * smith_g1(ndl, k);
+                                    float F = r0 + (1.0f - r0) * std::pow(1.0f - std::max(0.0f, dot(hv, v)), 5.0f);
+                                    spec_col += lrad * (F * D * G / std::max(1e-4f, 4.0f * ndv * ndl) * ndl);
+                                }
+                            }
+                        } else {
+                            float ndl = std::max(0.0f, dot(n, ldir));
+                            Vec3 hv = normalize(v + ldir);
+                            float D = ggx_d(std::max(0.0f, dot(n, hv)), alpha);
+                            spec_col += Vec3(1.0f, 0.96f, 0.90f) * (D * 0.18f * ndl);
+                        }
+                        Vec3 glass_col = lerp(refr_col, refl_col, std::clamp(fres * 1.15f + 0.08f, 0.08f, 0.92f)) + spec_col;
+                        if (sl.cur_emission[it.oid] > 0.0f) glass_col += mat.emission * sl.cur_emission[it.oid];
+                        float final_alpha = std::clamp(1.0f - trans_amt * (1.0f - fres * 0.85f), 0.18f, 1.0f);
+                        Vec3 blended = lerp(out_hdr[pidx], glass_col, std::max(final_alpha, 0.85f * (mat.transmission > 0.05f ? 1.0f : final_alpha)));
+                        if (is_finite(blended)) {
+                            out_hdr[pidx] = {std::min(blended.x, 16.0f), std::min(blended.y, 16.0f), std::min(blended.z, 16.0f)};
+                        }
+                        out_gnorm[pidx] = n;
+                        out_gdepth[pidx] = length(wp - sl.cam.origin);
+                        if (out_obj_id) (*out_obj_id)[pidx] = it.oid;
+                    }
+                }
+            }
+            // Refresh background copy for next transparent layer
+            bg_hdr = out_hdr;
         }
     }
 }
@@ -1797,9 +2015,20 @@ inline std::vector<uint8_t> render_scene_slices_rgb(const Scene& sc, const std::
 
     const SceneSlice& mid_sl = slices[slices.size() / 2];
 
-    if (cfg.engine == RenderEngine::Raster || cfg.engine == RenderEngine::Hybrid) {
-        render_scene_raster_or_hybrid(sc, mid_sl, cfg, rw, rh, hdr, g_norm, g_depth, g_alb,
-                                      need_mv ? &mv_px : nullptr, history, stats, shadow_cache);
+    std::vector<int32_t> obj_ids(npix, -1);
+    bool want_pass_exact = (cfg.pass == RenderPass::ObjectID || cfg.pass == RenderPass::Depth || cfg.pass == RenderPass::Normal);
+    bool want_obj_id = (cfg.pass == RenderPass::ObjectID);
+
+    if (cfg.engine == RenderEngine::Raster || cfg.engine == RenderEngine::Hybrid || want_pass_exact || cfg.pass == RenderPass::Wireframe) {
+        RenderSettings pass_cfg = cfg;
+        if (want_pass_exact && pass_cfg.engine == RenderEngine::PathTrace) pass_cfg.engine = RenderEngine::Raster;
+        if (cfg.pass == RenderPass::Wireframe) {
+            pass_cfg.engine = RenderEngine::Raster;
+            pass_cfg.wireframe = true;
+        }
+        render_scene_raster_or_hybrid(sc, mid_sl, pass_cfg, rw, rh, hdr, g_norm, g_depth, g_alb,
+                                      need_mv ? &mv_px : nullptr, history, stats, shadow_cache,
+                                      want_obj_id ? &obj_ids : nullptr);
     } else {
         size_t nslices = std::max<size_t>(1, slices.size());
         bool has_prev_mats = history && history->valid && (history->prev_world_mats.size() == sc.objects.size());
@@ -1840,7 +2069,61 @@ inline std::vector<uint8_t> render_scene_slices_rgb(const Scene& sc, const std::
         }
     }
 
-    if (cfg.denoise && cfg.engine != RenderEngine::Raster) {
+    // Exact pixel-accurate AI vision passes bypass ACES/bloom/FXAA so IDs/depths/normals stay uncorrupted
+    if (want_pass_exact) {
+        std::vector<uint8_t> out_rgb(static_cast<size_t>(dw) * dh * 3, 0);
+        float dmin = 1e9f, dmax = 0.0f;
+        if (cfg.pass == RenderPass::Depth) {
+            for (size_t i = 0; i < npix; ++i) {
+                float d = g_depth[i];
+                if (d < 490.0f && d > 0.01f) {
+                    dmin = std::min(dmin, d);
+                    dmax = std::max(dmax, d);
+                }
+            }
+            if (dmax <= dmin) { dmin = 1.0f; dmax = 100.0f; }
+        }
+        #pragma omp parallel for schedule(static)
+        for (int y = 0; y < dh; ++y) {
+            int sy = std::min(rh - 1, (y * rh) / dh);
+            for (int x = 0; x < dw; ++x) {
+                int sx = std::min(rw - 1, (x * rw) / dw);
+                size_t si = static_cast<size_t>(sy) * rw + sx;
+                size_t di = (static_cast<size_t>(y) * dw + x) * 3;
+                if (cfg.pass == RenderPass::ObjectID) {
+                    int oid = obj_ids[si];
+                    if (oid == -2) { out_rgb[di] = 40; out_rgb[di + 1] = 48; out_rgb[di + 2] = 58; }
+                    else if (oid < 0) { out_rgb[di] = 8; out_rgb[di + 1] = 10; out_rgb[di + 2] = 14; }
+                    else {
+                        uint32_t h = static_cast<uint32_t>(oid + 1) * 2654435761u;
+                        uint8_t r = static_cast<uint8_t>(60 + ((h >> 0) & 0xBF));
+                        uint8_t g = static_cast<uint8_t>(60 + ((h >> 8) & 0xBF));
+                        uint8_t b = static_cast<uint8_t>(60 + ((h >> 16) & 0xBF));
+                        if ((oid % 3) == 0) r = static_cast<uint8_t>(std::max<int>(r, 180));
+                        else if ((oid % 3) == 1) g = static_cast<uint8_t>(std::max<int>(g, 180));
+                        else b = static_cast<uint8_t>(std::max<int>(b, 180));
+                        out_rgb[di] = r; out_rgb[di + 1] = g; out_rgb[di + 2] = b;
+                    }
+                } else if (cfg.pass == RenderPass::Depth) {
+                    float d = g_depth[si];
+                    uint8_t v = 0;
+                    if (d < 490.0f && d > 0.01f) {
+                        float t = 1.0f - std::clamp((d - dmin) / std::max(0.01f, dmax - dmin), 0.0f, 1.0f);
+                        v = static_cast<uint8_t>(std::clamp(t * 255.0f, 0.0f, 255.0f));
+                    }
+                    out_rgb[di] = v; out_rgb[di + 1] = v; out_rgb[di + 2] = v;
+                } else { // Normal
+                    Vec3 n = normalize(g_norm[si]);
+                    out_rgb[di] = static_cast<uint8_t>(std::clamp((n.x * 0.5f + 0.5f) * 255.0f, 0.0f, 255.0f));
+                    out_rgb[di + 1] = static_cast<uint8_t>(std::clamp((n.y * 0.5f + 0.5f) * 255.0f, 0.0f, 255.0f));
+                    out_rgb[di + 2] = static_cast<uint8_t>(std::clamp((n.z * 0.5f + 0.5f) * 255.0f, 0.0f, 255.0f));
+                }
+            }
+        }
+        return out_rgb;
+    }
+
+    if (cfg.denoise && cfg.engine != RenderEngine::Raster && cfg.pass != RenderPass::Wireframe) {
         atrous_denoise_hdr(hdr, g_norm, g_depth, g_alb, rw, rh, 3);
     }
     if (history && cfg.temporal_ema) {
@@ -1875,11 +2158,11 @@ inline std::vector<uint8_t> render_scene_slices_rgb(const Scene& sc, const std::
 
     CompositorSettings cs;
     cs.exposure = cfg.exposure;
-    cs.bloom_strength = cfg.bloom_strength;
-    cs.vignette_strength = cfg.vignette_strength;
+    cs.bloom_strength = (cfg.pass == RenderPass::Wireframe || cfg.wireframe) ? 0.08f : cfg.bloom_strength;
+    cs.vignette_strength = (cfg.pass == RenderPass::Wireframe || cfg.wireframe) ? 0.08f : cfg.vignette_strength;
     cs.fxaa = cfg.fxaa;
     cs.cinema_bars = cfg.cinema_bars;
-    cs.chromatic_aberration = cfg.chromatic_aberration;
+    cs.chromatic_aberration = (cfg.pass == RenderPass::Wireframe || cfg.wireframe) ? 0.0f : cfg.chromatic_aberration;
     cs.temperature = cfg.temperature;
     cs.saturation = cfg.saturation;
     cs.contrast = cfg.contrast;
@@ -1941,7 +2224,9 @@ inline std::vector<uint8_t> render_scene_cinema_rgb(Scene& sc, float center_time
 inline std::vector<uint8_t> synthesize_interpolated_frame(const std::vector<uint8_t>& rgb_a,
                                                         const std::vector<uint8_t>& rgb_b,
                                                         const std::vector<Vec2>& mv_a_to_b,
-                                                        int w, int h, float alpha) {
+                                                        int w, int h, float alpha,
+                                                        const std::vector<float>* depth_a = nullptr,
+                                                        const std::vector<float>* depth_b = nullptr) {
     std::vector<uint8_t> out(static_cast<size_t>(w) * h * 3);
     auto sample_rgb = [&](const std::vector<uint8_t>& buf, float fx, float fy, float& r, float& g, float& b) {
         fx = std::clamp(fx, 0.0f, static_cast<float>(w - 1));
@@ -1961,6 +2246,17 @@ inline std::vector<uint8_t> synthesize_interpolated_frame(const std::vector<uint
         g = buf[i00 + 1] * w00 + buf[i10 + 1] * w10 + buf[i01 + 1] * w01 + buf[i11 + 1] * w11;
         b = buf[i00 + 2] * w00 + buf[i10 + 2] * w10 + buf[i01 + 2] * w01 + buf[i11 + 2] * w11;
     };
+    auto sample_depth = [&](const std::vector<float>* dbuf, int x, int y, int dw_ref) -> float {
+        if (!dbuf || dbuf->empty()) return 0.0f;
+        int dh_ref = static_cast<int>(dbuf->size()) / std::max(1, dw_ref);
+        int sx = std::clamp((x * dw_ref) / w, 0, dw_ref - 1);
+        int sy = std::clamp((y * dh_ref) / h, 0, dh_ref - 1);
+        return (*dbuf)[static_cast<size_t>(sy) * dw_ref + sx];
+    };
+    int depth_w = (depth_b && !depth_b->empty()) ? w : 0;
+    if (depth_b && !depth_b->empty() && static_cast<int>(depth_b->size()) != w * h) {
+        depth_w = std::max(1, w / 2);
+    }
 
     #pragma omp parallel for schedule(static)
     for (int y = 0; y < h; ++y) {
@@ -1971,18 +2267,54 @@ inline std::vector<uint8_t> synthesize_interpolated_frame(const std::vector<uint
             // 1-step midpoint flow refinement to reduce foreground haloing
             int mx = std::clamp(static_cast<int>(x + m.x * (1.0f - alpha)), 0, w - 1);
             int my = std::clamp(static_cast<int>(y + m.y * (1.0f - alpha)), 0, h - 1);
-            m = mv_a_to_b[static_cast<size_t>(my) * w + mx];
-            m.x = std::clamp(m.x, -42.0f, 42.0f);
-            m.y = std::clamp(m.y, -42.0f, 42.0f);
+            Vec2 m_ref = mv_a_to_b[static_cast<size_t>(my) * w + mx];
 
+            // Motion-magnitude discontinuity clamping
+            float mag = std::hypot(m_ref.x, m_ref.y);
+            float mv_jump = std::hypot(m_ref.x - m.x, m_ref.y - m.y);
+            float warp_conf = 1.0f;
+            if (mag > 24.0f) {
+                float scale = 24.0f / mag;
+                m_ref.x *= scale;
+                m_ref.y *= scale;
+                warp_conf *= std::clamp(1.0f - (mag - 24.0f) / 36.0f, 0.25f, 1.0f);
+            }
+            if (mv_jump > 8.0f) {
+                warp_conf *= std::clamp(1.0f - (mv_jump - 8.0f) / 18.0f, 0.15f, 1.0f);
+            }
+
+            // Depth discontinuity clamping (prevents ghosting/smearing across foreground edges)
+            float ax_f = x - m_ref.x * alpha;
+            float ay_f = y - m_ref.y * alpha;
+            float bx_f = x + m_ref.x * (1.0f - alpha);
+            float by_f = y + m_ref.y * (1.0f - alpha);
+            if (depth_a && depth_b && !depth_a->empty() && !depth_b->empty() && depth_w > 0) {
+                float da = sample_depth(depth_a, static_cast<int>(ax_f), static_cast<int>(ay_f), depth_w);
+                float db = sample_depth(depth_b, static_cast<int>(bx_f), static_cast<int>(by_f), depth_w);
+                float d_rel = std::fabs(da - db) / std::max(1.0f, std::min(da, db));
+                if (d_rel > 0.15f) {
+                    warp_conf *= std::clamp(1.0f - (d_rel - 0.15f) / 0.35f, 0.0f, 1.0f);
+                }
+            }
+
+            // Blend smoothly toward nearest keyframe on low-confidence disocclusions
+            Vec2 m_eff{m_ref.x * warp_conf, m_ref.y * warp_conf};
             float ar, ag, ab, br, bg, bb;
-            sample_rgb(rgb_a, x - m.x * alpha, y - m.y * alpha, ar, ag, ab);
-            sample_rgb(rgb_b, x + m.x * (1.0f - alpha), y + m.y * (1.0f - alpha), br, bg, bb);
+            sample_rgb(rgb_a, x - m_eff.x * alpha, y - m_eff.y * alpha, ar, ag, ab);
+            sample_rgb(rgb_b, x + m_eff.x * (1.0f - alpha), y + m_eff.y * (1.0f - alpha), br, bg, bb);
 
+            // Luma consistency guard against ghosting
+            float la = 0.299f * ar + 0.587f * ag + 0.114f * ab;
+            float lb = 0.299f * br + 0.587f * bg + 0.114f * bb;
+            float w_b = alpha;
+            if (std::fabs(la - lb) > 85.0f && warp_conf < 0.7f) {
+                w_b = (alpha >= 0.5f) ? 1.0f : 0.0f;
+            }
+            float w_a = 1.0f - w_b;
             size_t oi = pi * 3;
-            out[oi + 0] = static_cast<uint8_t>(std::clamp(ar * (1.0f - alpha) + br * alpha, 0.0f, 255.0f));
-            out[oi + 1] = static_cast<uint8_t>(std::clamp(ag * (1.0f - alpha) + bg * alpha, 0.0f, 255.0f));
-            out[oi + 2] = static_cast<uint8_t>(std::clamp(ab * (1.0f - alpha) + bb * alpha, 0.0f, 255.0f));
+            out[oi + 0] = static_cast<uint8_t>(std::clamp(ar * w_a + br * w_b, 0.0f, 255.0f));
+            out[oi + 1] = static_cast<uint8_t>(std::clamp(ag * w_a + bg * w_b, 0.0f, 255.0f));
+            out[oi + 2] = static_cast<uint8_t>(std::clamp(ab * w_a + bb * w_b, 0.0f, 255.0f));
         }
     }
     return out;
@@ -2168,6 +2500,7 @@ inline bool render_scene_video_mp4(Scene& sc, const std::string& out_path,
         if (key_indices.back() != frames - 1) key_indices.push_back(frames - 1);
 
         std::vector<uint8_t> prev_rgb;
+        std::vector<float> prev_depth;
         int prev_f = 0;
         for (size_t ki = 0; ki < key_indices.size(); ++ki) {
             int f = key_indices[ki];
@@ -2175,6 +2508,7 @@ inline bool render_scene_video_mp4(Scene& sc, const std::string& out_path,
             std::vector<Vec2> mv_px;
             auto cur_rgb = render_scene_cinema_rgb(sc, t, cfg, override_aperture, override_focus,
                                                    override_shutter_span, &hist, nullptr, &mv_px, &sm_cache);
+            std::vector<float> cur_depth = hist.prev_depth;
             if (ki == 0) {
                 std::vector<uint8_t> copy_rgb = cur_rgb;
                 if (!enqueue_frame(std::move(copy_rgb))) break;
@@ -2182,13 +2516,16 @@ inline bool render_scene_video_mp4(Scene& sc, const std::string& out_path,
                 int gap = f - prev_f;
                 for (int m = 1; m < gap; ++m) {
                     float alpha = static_cast<float>(m) / static_cast<float>(gap);
-                    auto interp = synthesize_interpolated_frame(prev_rgb, cur_rgb, mv_px, width, height, alpha);
+                    auto interp = synthesize_interpolated_frame(prev_rgb, cur_rgb, mv_px, width, height, alpha,
+                                                                prev_depth.empty() ? nullptr : &prev_depth,
+                                                                cur_depth.empty() ? nullptr : &cur_depth);
                     if (!enqueue_frame(std::move(interp))) break;
                 }
                 std::vector<uint8_t> copy_rgb = cur_rgb;
                 if (!enqueue_frame(std::move(copy_rgb))) break;
             }
             prev_rgb = std::move(cur_rgb);
+            prev_depth = std::move(cur_depth);
             prev_f = f;
 
             double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
@@ -2212,6 +2549,146 @@ inline bool render_scene_video_mp4(Scene& sc, const std::string& out_path,
     int status = 0;
     waitpid(pid, &status, 0);
     return write_ok && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+// =====================================================================
+// v9.0 Multi-Channel AOV Exporter (diffuse, glossy, emission, depth, normal, object_id, motion)
+// =====================================================================
+inline std::vector<std::string> export_scene_aovs(Scene& sc, float t_sec, const RenderSettings& cfg,
+                                                  const std::string& aov_csv, const std::string& out_prefix) {
+    std::vector<std::string> written;
+    if (aov_csv.empty()) return written;
+    sc.evaluate_at_time(t_sec);
+    int w = std::max(64, cfg.width);
+    int h = std::max(64, cfg.height);
+    float aspect = static_cast<float>(w) / static_cast<float>(h);
+    Camera cam = make_scene_camera(sc, t_sec, aspect);
+    SceneSlice sl = capture_scene_slice(sc, cam);
+
+    // Build list of requested channels
+    std::vector<std::string> channels;
+    std::string cur;
+    for (char c : aov_csv) {
+        if (c == ',') {
+            if (!cur.empty()) { channels.push_back(cur); cur.clear(); }
+        } else if (!std::isspace(static_cast<unsigned char>(c))) {
+            cur.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+        }
+    }
+    if (!cur.empty()) channels.push_back(cur);
+
+    size_t np = static_cast<size_t>(w) * h;
+    std::vector<Vec3> diffuse(np, {0, 0, 0}), glossy(np, {0, 0, 0}), emission(np, {0, 0, 0});
+    std::vector<Vec3> norm_buf(np, {0, 1, 0});
+    std::vector<float> depth_buf(np, 1e6f);
+    std::vector<int> oid_buf(np, -1);
+    std::vector<Vec2> motion_buf(np, {0, 0});
+
+    Camera prev_cam = make_scene_camera(sc, std::max(0.0f, t_sec - (1.0f / std::max(1, sc.fps))), aspect);
+    Vec3 sun_l = normalize(sc.sun_dir);
+    float min_d = 1e6f, max_d = 0.0f;
+
+    #pragma omp parallel for schedule(static)
+    for (int py = 0; py < h; ++py) {
+        float v = 1.0f - (py + 0.5f) / static_cast<float>(h);
+        for (int px = 0; px < w; ++px) {
+            float u = (px + 0.5f) / static_cast<float>(w);
+            size_t idx = static_cast<size_t>(py) * w + px;
+            Ray r = cam.get_ray(u, v);
+            SceneHit sh;
+            if (sc.trace_ray(r, 1e5f, sh) && sh.obj_idx >= 0) {
+                const auto& obj = sc.objects[sh.obj_idx];
+                const auto& mat = obj.mesh.mat;
+                EvaluatedSurface surf = evaluate_material_texture(&sc.tex_cache, mat, sh.local_point, sh.uv, sh.world_normal);
+                Vec3 n = surf.normal;
+                if (dot(r.dir, n) > 0.0f) n = -n;
+                Vec3 view = -r.dir;
+                float ndl = std::max(0.0f, dot(n, sun_l));
+                Vec3 hv = normalize(view + sun_l);
+                float ndh = std::max(0.0f, dot(n, hv));
+                float spec_pow = std::pow(ndh, std::max(4.0f, (1.0f - surf.roughness) * 96.0f));
+                diffuse[idx] = clamp01(surf.albedo * (1.0f - mat.metallic) * (0.2f + 0.85f * ndl));
+                Vec3 f0 = lerp(Vec3(0.04f, 0.04f, 0.04f), surf.albedo, mat.metallic);
+                glossy[idx] = clamp01(f0 * spec_pow * (1.2f - surf.roughness * 0.7f));
+                emission[idx] = clamp01(mat.emission * obj.cur_emission_strength);
+                norm_buf[idx] = n;
+                depth_buf[idx] = sh.t;
+                oid_buf[idx] = sh.obj_idx;
+                float pu = 0.0f, pv = 0.0f, pd = 0.0f;
+                if (prev_cam.project_world_to_uv(sh.world_point, pu, pv, pd)) {
+                    motion_buf[idx] = {(u - pu) * 8.0f, (v - pv) * 8.0f};
+                }
+            } else if (sc.show_floor && std::fabs(r.dir.y) > 1e-5f) {
+                float tf = (sc.floor_y - r.origin.y) / r.dir.y;
+                if (tf > 1e-3f && tf < 1e4f) {
+                    Vec3 fp = r.origin + r.dir * tf;
+                    diffuse[idx] = clamp01(sc.floor_color * (0.25f + 0.75f * std::max(0.0f, sun_l.y)));
+                    norm_buf[idx] = {0, 1, 0};
+                    depth_buf[idx] = tf;
+                    oid_buf[idx] = -2;
+                    float pu = 0.0f, pv = 0.0f, pd = 0.0f;
+                    if (prev_cam.project_world_to_uv(fp, pu, pv, pd)) {
+                        motion_buf[idx] = {(u - pu) * 8.0f, (v - pv) * 8.0f};
+                    }
+                }
+            }
+        }
+    }
+    for (float d : depth_buf) {
+        if (d < 1e5f) { min_d = std::min(min_d, d); max_d = std::max(max_d, d); }
+    }
+    float d_span = std::max(1e-3f, max_d - min_d);
+
+    auto write_buf = [&](const std::string& ch, const std::vector<uint8_t>& rgb) {
+        std::string p = out_prefix + "_" + ch + ".png";
+        if (write_png(p, w, h, 3, rgb.data())) written.push_back(p);
+    };
+    auto to_u8 = [](float x) -> uint8_t {
+        return static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(std::clamp(x, 0.0f, 1.0f) * 255.0f)), 0, 255));
+    };
+
+    for (const auto& ch : channels) {
+        std::vector<uint8_t> rgb(np * 3, 0);
+        if (ch == "diffuse") {
+            for (size_t i = 0; i < np; ++i) { rgb[i*3+0] = to_u8(diffuse[i].x); rgb[i*3+1] = to_u8(diffuse[i].y); rgb[i*3+2] = to_u8(diffuse[i].z); }
+        } else if (ch == "glossy") {
+            for (size_t i = 0; i < np; ++i) { rgb[i*3+0] = to_u8(glossy[i].x); rgb[i*3+1] = to_u8(glossy[i].y); rgb[i*3+2] = to_u8(glossy[i].z); }
+        } else if (ch == "emission") {
+            for (size_t i = 0; i < np; ++i) { rgb[i*3+0] = to_u8(emission[i].x); rgb[i*3+1] = to_u8(emission[i].y); rgb[i*3+2] = to_u8(emission[i].z); }
+        } else if (ch == "depth") {
+            for (size_t i = 0; i < np; ++i) {
+                uint8_t dv = depth_buf[i] < 1e5f ? to_u8(1.0f - (depth_buf[i] - min_d) / d_span) : 0;
+                rgb[i*3+0] = rgb[i*3+1] = rgb[i*3+2] = dv;
+            }
+        } else if (ch == "normal") {
+            for (size_t i = 0; i < np; ++i) {
+                rgb[i*3+0] = to_u8(norm_buf[i].x * 0.5f + 0.5f);
+                rgb[i*3+1] = to_u8(norm_buf[i].y * 0.5f + 0.5f);
+                rgb[i*3+2] = to_u8(norm_buf[i].z * 0.5f + 0.5f);
+            }
+        } else if (ch == "object_id") {
+            for (size_t i = 0; i < np; ++i) {
+                if (oid_buf[i] >= 0) {
+                    uint32_t h_id = static_cast<uint32_t>(oid_buf[i] + 1) * 2654435761u;
+                    rgb[i*3+0] = static_cast<uint8_t>(60 + ((h_id >> 0) & 0x7Fu) * 195u / 127u);
+                    rgb[i*3+1] = static_cast<uint8_t>(60 + ((h_id >> 8) & 0x7Fu) * 195u / 127u);
+                    rgb[i*3+2] = static_cast<uint8_t>(60 + ((h_id >> 16) & 0x7Fu) * 195u / 127u);
+                } else if (oid_buf[i] == -2) {
+                    rgb[i*3+0] = 40; rgb[i*3+1] = 48; rgb[i*3+2] = 58;
+                }
+            }
+        } else if (ch == "motion") {
+            for (size_t i = 0; i < np; ++i) {
+                rgb[i*3+0] = to_u8(motion_buf[i].x * 0.5f + 0.5f);
+                rgb[i*3+1] = to_u8(motion_buf[i].y * 0.5f + 0.5f);
+                rgb[i*3+2] = 128;
+            }
+        } else {
+            continue;
+        }
+        write_buf(ch, rgb);
+    }
+    return written;
 }
 
 } // namespace axm

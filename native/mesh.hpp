@@ -16,19 +16,28 @@ struct Material {
     float metallic = 0.65f;
     float roughness = 0.24f;
     float clearcoat = 0.25f;
+    float clearcoat_roughness = 0.08f;
+    float sheen = 0.0f;
+    float anisotropy = 0.0f;
     float ior = 1.45f;
     float transmission = 0.0f;
+    float opacity = 1.0f;
     float subsurface = 0.0f;
     Vec3 subsurface_color{0.92f, 0.36f, 0.24f};
+    Vec3 subsurface_radius{1.0f, 0.4f, 0.25f};
     Vec3 emission{0.0f, 0.0f, 0.0f};
     float emission_strength = 0.0f;
-    std::string texture = "none"; // none|wood|brushed_metal|carbon_fiber|marble|concrete|checker|noise_bump|image
+    float volume_density = 0.0f;
+    float volume_emission = 0.0f;
+    bool shadow_catcher = false;
+    std::string texture = "none"; // none|wood|brushed_metal|carbon_fiber|marble|concrete|checker|noise_bump|image|city_windows|asphalt|car_paint|tech_panel|brick|water_ripples|fabric
     float texture_scale = 1.0f;
     float bump_strength = 0.0f;
     bool triplanar = false;
     std::string albedo_map;
     std::string normal_map;
     std::string roughness_map;
+    std::string shader_graph_json;
 };
 
 struct TopologyReport {

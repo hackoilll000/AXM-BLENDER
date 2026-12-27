@@ -117,6 +117,7 @@ inline float hg_phase(float cos_theta, float g) {
 }
 
 enum class RenderEngine { PathTrace, Hybrid, Raster };
+enum class RenderPass { Beauty, Annotated, ObjectID, Depth, Normal, Wireframe };
 
 struct RenderSettings {
     int width = 512;
@@ -127,6 +128,7 @@ struct RenderSettings {
     bool denoise = true;
     float exposure = 1.0f;
     RenderEngine engine = RenderEngine::PathTrace;
+    RenderPass pass = RenderPass::Beauty;
     bool upscale_2x = false;
     float bloom_strength = 0.25f;
     float vignette_strength = 0.20f;

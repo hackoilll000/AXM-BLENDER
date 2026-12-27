@@ -64,16 +64,31 @@ inline bool segs_intersect_proper(const Vec2& a, const Vec2& b, const Vec2& c, c
     return (c1 * c2 < -1e-9) && (c3 * c4 < -1e-9);
 }
 
-// Bridge a CW hole into a CCW outer loop (by merging vertex arrays + keeping boundary segments distinct)
+// Bridge a CW hole into a CCW outer loop using exact Eberly +X ray & reflex-vertex visibility
 inline std::vector<std::array<int, 3>> triangulate_poly_with_holes(
     const std::vector<Vec2>& outer_ccw,
     const std::vector<std::vector<Vec2>>& holes_cw,
     std::vector<Vec2>& out_merged_pts) {
-    // Build single ring with Eberly hole bridging
     out_merged_pts = outer_ccw;
     std::vector<int> ring;
-    ring.reserve(outer_ccw.size() + holes_cw.size() * 8);
+    ring.reserve(outer_ccw.size() + holes_cw.size() * 16);
     for (int i = 0; i < static_cast<int>(outer_ccw.size()); ++i) ring.push_back(i);
+
+    auto cross2 = [](const Vec2& a, const Vec2& b, const Vec2& c) -> double {
+        return (static_cast<double>(b.x) - a.x) * (static_cast<double>(c.y) - a.y) -
+               (static_cast<double>(b.y) - a.y) * (static_cast<double>(c.x) - a.x);
+    };
+    auto same_pt = [](const Vec2& a, const Vec2& b) -> bool {
+        double dx = static_cast<double>(a.x) - b.x;
+        double dy = static_cast<double>(a.y) - b.y;
+        return (dx * dx + dy * dy) < 1e-10;
+    };
+    auto pt_in_tri_dbl = [&](const Vec2& p, const Vec2& a, const Vec2& b, const Vec2& c) -> bool {
+        double d1 = cross2(a, b, p);
+        double d2 = cross2(b, c, p);
+        double d3 = cross2(c, a, p);
+        return (d1 >= -1e-10 && d2 >= -1e-10 && d3 >= -1e-10);
+    };
 
     // Order holes by descending max-X
     std::vector<size_t> horder(holes_cw.size());
@@ -96,83 +111,179 @@ inline std::vector<std::array<int, 3>> triangulate_poly_with_holes(
         size_t h_v = hmax_idx[hi];
         Vec2 M = hole[h_v];
 
-        // Find mutually visible vertex on current ring by ray +X from M, fallback to closest visible vertex
-        int best_r_pos = -1;
-        float best_dist2 = 1e20f;
-        for (size_t rp = 0; rp < ring.size(); ++rp) {
-            int ov_idx = ring[rp];
-            Vec2 P = out_merged_pts[ov_idx];
-            if (P.x < M.x - 1e-4f) continue;
-            bool blocked = false;
-            for (size_t rp2 = 0; rp2 < ring.size(); ++rp2) {
-                Vec2 e0 = out_merged_pts[ring[rp2]];
-                Vec2 e1 = out_merged_pts[ring[(rp2 + 1) % ring.size()]];
-                if (segs_intersect_proper(M, P, e0, e1)) { blocked = true; break; }
+        // 1. Cast horizontal +X ray from M to closest ring edge (or vertex)
+        size_t rn = ring.size();
+        double best_ix = 1e30;
+        int hit_edge_a = -1;
+        int hit_exact_rp = -1;
+        for (size_t rp = 0; rp < rn; ++rp) {
+            const Vec2& A = out_merged_pts[ring[rp]];
+            const Vec2& B = out_merged_pts[ring[(rp + 1) % rn]];
+            // Skip edges that go purely left-to-right below/above or are behind M
+            if (std::max(A.x, B.x) < M.x - 1e-6f) continue;
+
+            // Check exact horizontal ray hit on vertex A
+            if (std::fabs(static_cast<double>(A.y) - M.y) < 1e-7 && A.x >= M.x - 1e-6f) {
+                double ix = A.x;
+                if (ix < best_ix - 1e-7) {
+                    best_ix = ix;
+                    hit_exact_rp = static_cast<int>(rp);
+                    hit_edge_a = static_cast<int>(rp);
+                }
             }
-            if (!blocked) {
-                float d2 = (P.x - M.x) * (P.x - M.x) + (P.y - M.y) * (P.y - M.y);
-                if (d2 < best_dist2) { best_dist2 = d2; best_r_pos = static_cast<int>(rp); }
+
+            // Standard half-open vertical span intersection on segment AB
+            bool straddle = ((A.y <= M.y && B.y > M.y) || (B.y <= M.y && A.y > M.y));
+            if (!straddle) continue;
+            double t = (static_cast<double>(M.y) - A.y) / (static_cast<double>(B.y) - A.y);
+            double ix = static_cast<double>(A.x) + t * (static_cast<double>(B.x) - A.x);
+            if (ix >= static_cast<double>(M.x) - 1e-6 && ix < best_ix) {
+                best_ix = ix;
+                hit_edge_a = static_cast<int>(rp);
+                hit_exact_rp = -1;
             }
         }
-        if (best_r_pos < 0) {
-            for (size_t rp = 0; rp < ring.size(); ++rp) {
-                Vec2 P = out_merged_pts[ring[rp]];
-                float d2 = (P.x - M.x) * (P.x - M.x) + (P.y - M.y) * (P.y - M.y);
-                if (d2 < best_dist2) { best_dist2 = d2; best_r_pos = static_cast<int>(rp); }
+
+        int best_r_pos = -1;
+        if (hit_exact_rp >= 0) {
+            best_r_pos = hit_exact_rp;
+        } else if (hit_edge_a >= 0) {
+            int rA = hit_edge_a;
+            int rB = (hit_edge_a + 1) % static_cast<int>(rn);
+            const Vec2& A = out_merged_pts[ring[rA]];
+            const Vec2& B = out_merged_pts[ring[rB]];
+            int p_rp = (A.x >= B.x) ? rA : rB;
+            Vec2 P = out_merged_pts[ring[p_rp]];
+            Vec2 I{static_cast<float>(best_ix), M.y};
+
+            // Ensure triangle orientation (M, I, P) is CCW for reflex containment test
+            Vec2 t0 = M, t1 = I, t2 = P;
+            if (cross2(t0, t1, t2) < 0.0) std::swap(t1, t2);
+
+            double best_tan = 1e30;
+            double best_d2 = 1e30;
+            int best_reflex = -1;
+            for (size_t rp = 0; rp < rn; ++rp) {
+                if (static_cast<int>(rp) == p_rp) continue;
+                const Vec2& R = out_merged_pts[ring[rp]];
+                if (R.x < M.x - 1e-6f) continue;
+                // Reflex vertex test in CCW ring: cross(prev, curr, next) < 0
+                const Vec2& Rp = out_merged_pts[ring[(rp + rn - 1) % rn]];
+                const Vec2& Rn = out_merged_pts[ring[(rp + 1) % rn]];
+                if (cross2(Rp, R, Rn) >= 1e-9) continue;
+                if (!pt_in_tri_dbl(R, t0, t1, t2)) continue;
+                double dx = static_cast<double>(R.x) - M.x;
+                double dy = std::fabs(static_cast<double>(R.y) - M.y);
+                double tan_a = (dx > 1e-9) ? (dy / dx) : 1e20;
+                double d2 = dx * dx + dy * dy;
+                if (tan_a < best_tan - 1e-9 || (std::fabs(tan_a - best_tan) <= 1e-9 && d2 < best_d2)) {
+                    best_tan = tan_a;
+                    best_d2 = d2;
+                    best_reflex = static_cast<int>(rp);
+                }
+            }
+            best_r_pos = (best_reflex >= 0) ? best_reflex : p_rp;
+        } else {
+            // Absolute fallback: nearest visible ring vertex
+            double best_d2 = 1e30;
+            for (size_t rp = 0; rp < rn; ++rp) {
+                const Vec2& P = out_merged_pts[ring[rp]];
+                bool blocked = false;
+                for (size_t rp2 = 0; rp2 < rn; ++rp2) {
+                    const Vec2& e0 = out_merged_pts[ring[rp2]];
+                    const Vec2& e1 = out_merged_pts[ring[(rp2 + 1) % rn]];
+                    if (segs_intersect_proper(M, P, e0, e1)) { blocked = true; break; }
+                }
+                if (!blocked) {
+                    double d2 = (double(P.x) - M.x) * (double(P.x) - M.x) + (double(P.y) - M.y) * (double(P.y) - M.y);
+                    if (d2 < best_d2) { best_d2 = d2; best_r_pos = static_cast<int>(rp); }
+                }
             }
         }
         if (best_r_pos < 0) continue;
+
+        // If best_r_pos appears multiple times in ring (already bridged), choose the occurrence whose angular sector contains M
+        int chosen_rp = best_r_pos;
+        const Vec2& target_P = out_merged_pts[ring[best_r_pos]];
+        int best_occ_score = -1;
+        for (size_t rp = 0; rp < rn; ++rp) {
+            if (!same_pt(out_merged_pts[ring[rp]], target_P)) continue;
+            const Vec2& prevP = out_merged_pts[ring[(rp + rn - 1) % rn]];
+            const Vec2& nextP = out_merged_pts[ring[(rp + 1) % rn]];
+            bool is_convex = cross2(prevP, target_P, nextP) >= 0.0;
+            bool in_cone = is_convex
+                ? (cross2(prevP, target_P, M) >= -1e-9 && cross2(target_P, nextP, M) >= -1e-9)
+                : (cross2(prevP, target_P, M) >= -1e-9 || cross2(target_P, nextP, M) >= -1e-9);
+            int score = in_cone ? 2 : 1;
+            if (score > best_occ_score) {
+                best_occ_score = score;
+                chosen_rp = static_cast<int>(rp);
+            }
+        }
 
         int hole_base = static_cast<int>(out_merged_pts.size());
         out_merged_pts.insert(out_merged_pts.end(), hole.begin(), hole.end());
 
         std::vector<int> next_ring;
         next_ring.reserve(ring.size() + hole.size() + 2);
-        for (int rp = 0; rp <= best_r_pos; ++rp) next_ring.push_back(ring[rp]);
+        for (int rp = 0; rp <= chosen_rp; ++rp) next_ring.push_back(ring[rp]);
         for (size_t k = 0; k < hole.size(); ++k) {
             next_ring.push_back(hole_base + static_cast<int>((h_v + k) % hole.size()));
         }
         next_ring.push_back(hole_base + static_cast<int>(h_v));
-        next_ring.push_back(ring[best_r_pos]);
-        for (size_t rp = static_cast<size_t>(best_r_pos) + 1; rp < ring.size(); ++rp) next_ring.push_back(ring[rp]);
+        next_ring.push_back(ring[chosen_rp]);
+        for (size_t rp = static_cast<size_t>(chosen_rp) + 1; rp < ring.size(); ++rp) next_ring.push_back(ring[rp]);
         ring.swap(next_ring);
     }
 
     // Ear clip using ring indices directly (never duplicate vertex positions, keeping topology 100% manifold!)
     std::vector<std::array<int, 3>> out;
     if (ring.size() < 3) return out;
-    auto cross2 = [](const Vec2& a, const Vec2& b, const Vec2& c) -> double {
-        return (static_cast<double>(b.x) - a.x) * (static_cast<double>(c.y) - a.y) -
-               (static_cast<double>(b.y) - a.y) * (static_cast<double>(c.x) - a.x);
-    };
-    int guard = static_cast<int>(ring.size() * ring.size()) + 32;
-    while (ring.size() > 3 && guard-- > 0) {
-        bool clipped = false;
-        size_t m = ring.size();
-        for (size_t i = 0; i < m; ++i) {
-            int ip = ring[(i + m - 1) % m];
-            int ic = ring[i];
-            int in = ring[(i + 1) % m];
-            if (ip == ic || ic == in || in == ip) continue;
-            if (cross2(out_merged_pts[ip], out_merged_pts[ic], out_merged_pts[in]) <= 1e-8) continue;
-            bool inside = false;
-            for (size_t j = 0; j < m; ++j) {
-                int ij = ring[j];
-                if (ij == ip || ij == ic || ij == in) continue;
-                if (cad_detail::point_in_tri_2d(out_merged_pts[ij], out_merged_pts[ip], out_merged_pts[ic], out_merged_pts[in])) {
-                    inside = true;
+
+    auto clip_loop = [&](double area_eps, bool allow_zero_area_bridge) {
+        int guard = static_cast<int>(ring.size() * ring.size()) + 128;
+        while (ring.size() > 3 && guard-- > 0) {
+            bool clipped = false;
+            size_t m = ring.size();
+            for (size_t i = 0; i < m; ++i) {
+                int ip = ring[(i + m - 1) % m];
+                int ic = ring[i];
+                int in = ring[(i + 1) % m];
+                if (ip == ic || ic == in || in == ip) continue;
+                const Vec2& A = out_merged_pts[ip];
+                const Vec2& B = out_merged_pts[ic];
+                const Vec2& C = out_merged_pts[in];
+                double cr = cross2(A, B, C);
+                if (allow_zero_area_bridge) {
+                    if (cr < -area_eps) continue;
+                } else {
+                    if (cr <= area_eps) continue;
+                }
+                bool inside = false;
+                for (size_t j = 0; j < m; ++j) {
+                    int ij = ring[j];
+                    if (ij == ip || ij == ic || ij == in) continue;
+                    const Vec2& Q = out_merged_pts[ij];
+                    if (same_pt(Q, A) || same_pt(Q, B) || same_pt(Q, C)) continue;
+                    if (pt_in_tri_dbl(Q, A, B, C)) {
+                        inside = true;
+                        break;
+                    }
+                }
+                if (!inside) {
+                    out.push_back({ip, ic, in});
+                    ring.erase(ring.begin() + static_cast<long>(i));
+                    clipped = true;
                     break;
                 }
             }
-            if (!inside) {
-                out.push_back({ip, ic, in});
-                ring.erase(ring.begin() + static_cast<long>(i));
-                clipped = true;
-                break;
-            }
+            if (!clipped) break;
         }
-        if (!clipped) break;
-    }
+    };
+
+    clip_loop(1e-9, false);
+    if (ring.size() > 3) clip_loop(1e-11, false);
+    if (ring.size() > 3) clip_loop(1e-9, true);
     if (ring.size() == 3 && ring[0] != ring[1] && ring[1] != ring[2] && ring[2] != ring[0]) {
         out.push_back({ring[0], ring[1], ring[2]});
     }

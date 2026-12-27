@@ -6,6 +6,7 @@ import {
   ChevronUp,
   Code2,
   Download,
+  Eye,
   Film,
   Flame,
   FolderInput,
@@ -26,7 +27,10 @@ import {
   Undo2,
   X,
 } from 'lucide-react';
+import { ModifierStackPanel } from './components/ModifierStackPanel';
+import { OutlinerPanel } from './components/OutlinerPanel';
 import { PlaytestViewport } from './components/PlaytestViewport';
+import { serializeShaderGraphJson, ShaderGraphPanel } from './components/ShaderGraphPanel';
 import { StudioViewport, StudioViewportHandle } from './components/StudioViewport';
 import {
   CinemaCameraConfig,
@@ -36,8 +40,10 @@ import {
   RenderEngineMode,
   RenderModalState,
   SculptBrushKind,
+  ShaderGraphConfig,
   StudioObject,
   TopologyReport,
+  VisionPassMode,
   VolumetricFogConfig,
   WorkspaceTab,
 } from './types/studio';
@@ -58,6 +64,8 @@ function defaultDslForKind(kind: PrimitiveKind): string {
   if (kind === 'torus') return 'torus(1.25, 0.42, 36, 18)';
   if (kind === 'cylinder') return 'cylinder(1.0, 2.3, 32)';
   if (kind === 'cone') return 'cone(1.25, 0.0, 2.3, 32)';
+  if (kind === 'screw') return 'screw(1.15, 0.24, 1.05, 2.5, 48, 10)';
+  if (kind === 'bezier_tube') return 'bezier_tube(-1.5,-0.5,0,-0.6,1.8,0.6,0.6,-1.6,-0.6,1.5,0.7,0,0.26,24,12)';
   return 'box(2.2, 2.2, 2.2) |> bevel(0.16, 2, edges(all))';
 }
 
@@ -128,6 +136,8 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('viewport');
   const [interactionMode, setInteractionMode] = useState<InteractionMode>('sculpt');
   const [wireframe, setWireframe] = useState(false);
+  const [showGrid, setShowGrid] = useState(true);
+  const [shadowCatcher, setShadowCatcher] = useState(false);
   const [dockCollapsed, setDockCollapsed] = useState(false);
 
   // Objects & selection
@@ -191,6 +201,14 @@ export default function App() {
   const [moviePreset, setMoviePreset] = useState(false);
   const [cinemaBars, setCinemaBars] = useState(false);
 
+  // v8.0 AI Vision Overlay & Live SSE Sync state
+  const [visionPass, setVisionPass] = useState<VisionPassMode>('beauty');
+  const [visionOverlayUrl, setVisionOverlayUrl] = useState<string | null>(null);
+  const [visionLegend, setVisionLegend] = useState<Array<{ hex: string; name: string }>>([]);
+  const [visionBusy, setVisionBusy] = useState(false);
+  const [liveSyncConnected, setLiveSyncConnected] = useState(false);
+  const suppressSyncRef = useRef(false);
+
   // Async busy status & modal output
   const [busyLabel, setBusyLabel] = useState<string | null>(null);
   const [statusNotice, setStatusNotice] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
@@ -222,6 +240,8 @@ export default function App() {
       duration: durationSec,
       floor_y: 0.0,
       show_floor: true,
+      show_grid: showGrid,
+      shadow_catcher: shadowCatcher,
       floor_color: [0.09, 0.1, 0.13],
       fog: {
         enabled: fog.enabled,
@@ -280,16 +300,112 @@ export default function App() {
           metallic: o.metallic,
           roughness: o.roughness,
           clearcoat: o.clearcoat,
+          clearcoat_roughness: o.clearcoatRoughness ?? 0.08,
+          sheen: o.sheen ?? 0,
+          anisotropy: o.anisotropy ?? 0,
           transmission: o.transmission,
           ior: o.ior,
           subsurface: o.subsurface,
           subsurface_color: hexToRgbArray(o.subsurfaceColor),
           emission: hexToRgbArray(o.color),
           emission_strength: o.emissionStrength,
+          ...(serializeShaderGraphJson(o.shaderGraph) ? { shader_graph: serializeShaderGraphJson(o.shaderGraph) } : {}),
         },
       })),
     };
-  }, [objects, cameraConfig, fog, fps, durationSec]);
+  }, [objects, cameraConfig, fog, fps, durationSec, showGrid, shadowCatcher]);
+
+  // Connect to live SSE stream so MCP/AI agent edits update Studio immediately
+  useEffect(() => {
+    let es: EventSource | null = null;
+    try {
+      es = new EventSource('/api/live/events');
+      es.onopen = () => setLiveSyncConnected(true);
+      es.onerror = () => setLiveSyncConnected(false);
+      es.addEventListener('scene_update', (evt) => {
+        try {
+          const payload = JSON.parse((evt as MessageEvent).data);
+          if (!payload || payload.source === 'studio') return;
+          const scene = payload.scene;
+          if (!scene || typeof scene !== 'object') return;
+          suppressSyncRef.current = true;
+          if (typeof scene.show_grid === 'boolean') setShowGrid(scene.show_grid);
+          if (scene.camera && Array.isArray(scene.camera.eye) && Array.isArray(scene.camera.target)) {
+            const eye = scene.camera.eye.slice(0, 3).map(Number) as [number, number, number];
+            const target = scene.camera.target.slice(0, 3).map(Number) as [number, number, number];
+            setCameraConfig((prev) => ({
+              ...prev,
+              eye,
+              target,
+              ...(typeof scene.camera.fov === 'number' ? { fov: scene.camera.fov } : {}),
+            }));
+            viewportRef.current?.setCameraExact(eye, target);
+          }
+          if (Array.isArray(scene.objects) && scene.objects.length > 0 && !activeSceneFile) {
+            const rgbToHex = (arr: unknown, fallback: string) => {
+              if (!Array.isArray(arr) || arr.length < 3) return fallback;
+              const c = (v: unknown) => Math.max(0, Math.min(255, Math.round(Number(v) * 255))).toString(16).padStart(2, '0');
+              return `#${c(arr[0])}${c(arr[1])}${c(arr[2])}`;
+            };
+            const inferKind = (dsl: string): PrimitiveKind => {
+              const l = dsl.toLowerCase();
+              if (l.includes('sphere')) return 'sphere';
+              if (l.includes('torus')) return 'torus';
+              if (l.includes('cylinder')) return 'cylinder';
+              if (l.includes('cone')) return 'cone';
+              return 'box';
+            };
+            const mapped: StudioObject[] = scene.objects.map((so: any, i: number) => ({
+              id: `live_${String(so.name || i).replace(/[^a-zA-Z0-9_-]/g, '_')}`,
+              name: String(so.name || `Object_${i + 1}`),
+              type: inferKind(String(so.dsl || 'box')),
+              dsl: String(so.dsl || 'box(2,2,2)'),
+              position: Array.isArray(so.pos) ? (so.pos.slice(0, 3).map(Number) as [number, number, number]) : [0, 1, 0],
+              rotation: Array.isArray(so.rot) ? (so.rot.slice(0, 3).map(Number) as [number, number, number]) : [0, 0, 0],
+              scale: Array.isArray(so.scale) ? (so.scale.slice(0, 3).map(Number) as [number, number, number]) : [1, 1, 1],
+              color: rgbToHex(so.material?.albedo, '#cbd5e1'),
+              metallic: Number(so.material?.metallic ?? 0.1),
+              roughness: Number(so.material?.roughness ?? 0.35),
+              clearcoat: Number(so.material?.clearcoat ?? 0),
+              transmission: Number(so.material?.transmission ?? 0),
+              ior: Number(so.material?.ior ?? 1.5),
+              subsurface: Number(so.material?.subsurface ?? 0),
+              subsurfaceColor: rgbToHex(so.material?.subsurface_color, '#ffb36b'),
+              emissionStrength: Number(so.material?.emission_strength ?? 0),
+              subdivisions: 2,
+              visible: so.visible !== false,
+            }));
+            setObjects(mapped);
+          }
+          window.setTimeout(() => { suppressSyncRef.current = false; }, 120);
+        } catch {
+          suppressSyncRef.current = false;
+        }
+      });
+    } catch {
+      setLiveSyncConnected(false);
+    }
+    return () => {
+      es?.close();
+    };
+  }, [activeSceneFile]);
+
+  // Push human Studio edits back to the live MCP session (debounced)
+  const syncTimerRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (suppressSyncRef.current || activeSceneFile) return;
+    if (syncTimerRef.current) window.clearTimeout(syncTimerRef.current);
+    syncTimerRef.current = window.setTimeout(() => {
+      void fetch('/api/live/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ source: 'studio', scene: buildInlineSceneJson() }),
+      }).catch(() => {});
+    }, 350);
+    return () => {
+      if (syncTimerRef.current) window.clearTimeout(syncTimerRef.current);
+    };
+  }, [objects, cameraConfig, fog, showGrid, activeSceneFile, buildInlineSceneJson]);
 
   useEffect(() => {
     if (!activeSceneFile && activeTab === 'code') {
@@ -319,6 +435,59 @@ export default function App() {
       setBusyLabel(null);
     }
   }, []);
+
+  const runVisionPass = useCallback(async (pass: VisionPassMode) => {
+    setVisionPass(pass);
+    if (pass === 'beauty') {
+      setVisionOverlayUrl(null);
+      setVisionLegend([]);
+      return;
+    }
+    setVisionBusy(true);
+    try {
+      const payload: Record<string, unknown> = {
+        pass,
+        width: 960,
+        height: 540,
+        no_grid: !showGrid,
+      };
+      if (activeSceneFile) {
+        payload.scene_file = activeSceneFile;
+      } else {
+        payload.scene = buildInlineSceneJson();
+      }
+      const res = await fetch('/api/mcp/tool', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tool: 'axm_look', arguments: payload }),
+      });
+      const data = await res.json();
+      if (!res.ok || data.success !== true) {
+        throw new Error(data.error || `Vision pass '${pass}' failed`);
+      }
+      if (data.image_url) {
+        setVisionOverlayUrl(`${data.image_url}?t=${Date.now()}`);
+      }
+      const legendObj = data.legend;
+      if (legendObj && typeof legendObj === 'object') {
+        const entries = Object.entries(legendObj).map(([hex, name]) => ({
+          hex,
+          name: String(name),
+        }));
+        setVisionLegend(entries);
+      } else {
+        setVisionLegend([]);
+      }
+      setStatusNotice({
+        kind: 'ok',
+        text: `AI Vision '${pass}' pass rendered in ${Math.round(data.render?.render_ms || data.elapsed_ms || 0)} ms.`,
+      });
+    } catch (err) {
+      setStatusNotice({ kind: 'error', text: err instanceof Error ? err.message : 'Vision pass failed' });
+    } finally {
+      setVisionBusy(false);
+    }
+  }, [activeSceneFile, buildInlineSceneJson, showGrid]);
 
   const triggerF12Render = useCallback(async () => {
     const args: Record<string, unknown> = {
@@ -931,50 +1100,17 @@ export default function App() {
             )}
           </div>
 
-          {/* Outliner */}
-          <div className="p-4 border-b border-[#262b36] space-y-2.5">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-slate-300 flex items-center gap-1.5">
-                <Layers className="w-3.5 h-3.5 text-[#e87d0d]" /> Outliner
-              </span>
-              <span className="text-[11px] font-mono tabular-nums text-slate-400">{objects.length} meshes</span>
-            </div>
-
-            <div className="flex flex-wrap gap-1">
-              {(['box', 'sphere', 'torus', 'cylinder', 'cone'] as PrimitiveKind[]).map((kind) => (
-                <button
-                  key={kind}
-                  onClick={() => addObject(kind)}
-                  className="px-2 py-1 bg-[#0f1115] hover:bg-[#1f2430] border border-[#262b36] rounded text-[11px] text-slate-300 capitalize flex items-center gap-1 cursor-pointer"
-                >
-                  <Plus className="w-2.5 h-2.5 text-[#e87d0d]" /> {kind}
-                </button>
-              ))}
-            </div>
-
-            <div className="space-y-1 max-h-40 overflow-y-auto">
-              {objects.map((o) => (
-                <div
-                  key={o.id}
-                  onClick={() => { setSelectedId(o.id); if (activeGlbUrl) setActiveGlbUrl(null); }}
-                  className={`flex items-center justify-between px-2.5 py-1.5 rounded text-xs cursor-pointer transition-colors ${
-                    selectedId === o.id && !activeGlbUrl
-                      ? 'bg-[#262b36] text-white font-medium'
-                      : 'text-slate-400 hover:bg-[#1d212b] hover:text-slate-200'
-                  }`}
-                >
-                  <span className="truncate">{o.name}</span>
-                  <button
-                    onClick={(e) => { e.stopPropagation(); deleteObject(o.id); }}
-                    className="p-0.5 text-slate-500 hover:text-red-400 cursor-pointer"
-                    aria-label={`Delete ${o.name}`}
-                  >
-                    <Trash2 className="w-3 h-3" />
-                  </button>
-                </div>
-              ))}
-            </div>
-          </div>
+          {/* v9.0 Outliner & Collections */}
+          <OutlinerPanel
+            objects={objects}
+            selectedId={selectedId}
+            activeGlbUrl={activeGlbUrl}
+            onSelect={(id) => { setSelectedId(id); if (activeGlbUrl) setActiveGlbUrl(null); }}
+            onAdd={addObject}
+            onDelete={deleteObject}
+            onToggleVisible={(id) => setObjects((prev) => prev.map((o) => o.id === id ? { ...o, visible: o.visible === false ? true : false } : o))}
+            onToggleLocked={(id) => setObjects((prev) => prev.map((o) => o.id === id ? { ...o, locked: !o.locked } : o))}
+          />
 
           {/* Native Pipe DSL & Importer */}
           <div className="p-4 space-y-3">
@@ -1021,12 +1157,19 @@ export default function App() {
         <main className="flex-1 flex flex-col min-w-0 min-h-0 bg-[#0f1115] relative">
           {activeTab === 'viewport' && (
             <>
-              {/* Subtle top-left viewport camera/wireframe bar */}
-              <div className="absolute top-3 left-3 z-10 flex items-center gap-1.5 bg-[#161920]/95 border border-[#262b36] rounded-md px-2 py-1 text-[11px]">
+              {/* Subtle top-left viewport camera/wireframe/grid/AI-vision bar */}
+              <div className="absolute top-3 left-3 z-20 flex flex-wrap items-center gap-1.5 bg-[#161920]/95 border border-[#262b36] rounded-md px-2 py-1 text-[11px]">
                 {(['iso', 'front', 'side', 'top'] as const).map((camView) => (
                   <button
                     key={camView}
-                    onClick={() => viewportRef.current?.setCameraPreset(camView)}
+                    onClick={() => {
+                      if (visionOverlayUrl) {
+                        setVisionPass('beauty');
+                        setVisionOverlayUrl(null);
+                        setVisionLegend([]);
+                      }
+                      viewportRef.current?.setCameraPreset(camView);
+                    }}
                     className="px-2 py-0.5 text-slate-300 hover:text-white hover:bg-[#262b36] rounded capitalize cursor-pointer"
                   >
                     {camView}
@@ -1041,6 +1184,33 @@ export default function App() {
                 >
                   <Grid className="w-3 h-3" /> Wireframe
                 </button>
+                <button
+                  onClick={() => setShowGrid((g) => !g)}
+                  className={`px-2 py-0.5 rounded cursor-pointer ${
+                    showGrid ? 'bg-[#262b36] text-slate-100' : 'text-slate-500 hover:bg-[#262b36] hover:text-slate-200'
+                  }`}
+                  title="Toggle viewport & native render floor grid (--no-grid)"
+                >
+                  Grid
+                </button>
+                <span className="text-slate-600">|</span>
+                <span className="flex items-center gap-1 text-slate-400 pl-0.5" title={liveSyncConnected ? 'Live SSE sync active' : 'Live sync offline'}>
+                  <Eye className="w-3 h-3 text-cyan-400" />
+                  <select
+                    aria-label="AI Vision Overlay Pass"
+                    value={visionPass}
+                    disabled={visionBusy}
+                    onChange={(e) => void runVisionPass(e.target.value as VisionPassMode)}
+                    className="bg-[#0f1115] border border-[#262b36] focus:border-cyan-400 outline-none rounded px-1.5 py-0.5 text-[11px] text-slate-100 cursor-pointer"
+                  >
+                    <option value="beauty">Live WebGL</option>
+                    <option value="annotated">AI Annotated</option>
+                    <option value="object_id">Object ID</option>
+                    <option value="depth">Depth Map</option>
+                    <option value="normal">World Normal</option>
+                    <option value="wireframe">Tech Wireframe</option>
+                  </select>
+                </span>
                 {activeGlbUrl && (
                   <>
                     <span className="text-slate-600">|</span>
@@ -1054,7 +1224,7 @@ export default function App() {
                 )}
               </div>
 
-              <div className="flex-1 min-h-0">
+              <div className="flex-1 min-h-0 relative">
                 <StudioViewport
                   ref={viewportRef}
                   objects={objects}
@@ -1062,6 +1232,7 @@ export default function App() {
                   onSelectObject={setSelectedId}
                   mode={interactionMode}
                   wireframe={wireframe}
+                  showGrid={showGrid}
                   brush={brush}
                   brushRadius={brushRadius}
                   brushStrength={brushStrength}
@@ -1075,6 +1246,42 @@ export default function App() {
                     setSculptVertCount(v);
                   }}
                 />
+                {visionOverlayUrl && visionPass !== 'beauty' && (
+                  <div className="absolute inset-0 z-10 bg-[#0b0d12] flex flex-col items-center justify-center">
+                    <img
+                      src={visionOverlayUrl}
+                      alt={`AI Vision ${visionPass} pass`}
+                      className="w-full h-full object-contain"
+                    />
+                    <div className="absolute top-3 right-3 flex items-center gap-2 bg-[#161920]/95 border border-[#262b36] rounded px-2.5 py-1 text-[11px]">
+                      <span className="font-mono uppercase text-cyan-300">{visionPass.replace('_', ' ')}</span>
+                      <button
+                        onClick={() => void runVisionPass(visionPass)}
+                        disabled={visionBusy}
+                        className="text-slate-300 hover:text-white cursor-pointer"
+                      >
+                        Refresh
+                      </button>
+                      <button
+                        onClick={() => void runVisionPass('beauty')}
+                        className="text-slate-400 hover:text-white cursor-pointer"
+                        aria-label="Close vision overlay"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    {visionPass === 'object_id' && visionLegend.length > 0 && (
+                      <div className="absolute bottom-3 left-3 max-w-md flex flex-wrap gap-1.5 bg-[#161920]/95 border border-[#262b36] rounded px-2.5 py-2 text-[11px]">
+                        {visionLegend.map((item) => (
+                          <span key={item.hex} className="inline-flex items-center gap-1.5 px-1.5 py-0.5 bg-[#0f1115] border border-[#262b36] rounded font-mono text-slate-200">
+                            <span className="w-2.5 h-2.5 rounded-sm shrink-0" style={{ backgroundColor: item.hex }} />
+                            <span>{item.name}</span>
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
 
               {/* Collapsible Bottom Physics, Timeline & Export Dock */}
@@ -1441,13 +1648,16 @@ export default function App() {
                 ['Metallic', 'metallic', 0, 1, 0.02],
                 ['Roughness', 'roughness', 0.02, 1, 0.02],
                 ['Clearcoat', 'clearcoat', 0, 1, 0.02],
+                ['Coat Roughness', 'clearcoatRoughness', 0.02, 1, 0.02],
+                ['Sheen (Fabric)', 'sheen', 0, 1, 0.02],
+                ['Anisotropy', 'anisotropy', 0, 1, 0.02],
                 ['Transmission (Glass)', 'transmission', 0, 1, 0.02],
                 ['IOR', 'ior', 1.0, 2.4, 0.02],
                 ['Subsurface (SSS)', 'subsurface', 0, 1, 0.02],
                 ['Emission Strength', 'emissionStrength', 0, 10, 0.25],
               ].map(([label, key, min, max, step]) => {
                 const k = key as keyof StudioObject;
-                const val = Number(selectedObj[k] || 0);
+                const val = Number(selectedObj[k] ?? (k === 'clearcoatRoughness' ? 0.08 : 0));
                 return (
                   <div key={String(k)} className="space-y-0.5">
                     <div className="flex justify-between text-slate-400">
@@ -1476,6 +1686,57 @@ export default function App() {
                   className="w-10 h-6 bg-transparent border border-[#262b36] rounded cursor-pointer"
                 />
               </div>
+
+              <label className="flex items-center justify-between pt-1 text-slate-400 cursor-pointer">
+                <span>Floor Shadow Catcher</span>
+                <input
+                  type="checkbox"
+                  checked={shadowCatcher}
+                  onChange={(e) => setShadowCatcher(e.target.checked)}
+                  className="accent-[#e87d0d]"
+                />
+              </label>
+
+              <ShaderGraphPanel
+                config={
+                  selectedObj.shaderGraph || {
+                    enabled: false,
+                    generator: 'voronoi',
+                    scale: 2.0,
+                    colorA: selectedObj.color,
+                    colorB: '#1e3a8a',
+                    roughnessFromFac: true,
+                  }
+                }
+                onChange={(shaderGraph: ShaderGraphConfig) => updateSelected({ shaderGraph })}
+              />
+
+              <ModifierStackPanel
+                object={selectedObj}
+                busy={Boolean(busyLabel)}
+                onUpdateModifiers={(modifiers, compiledDsl) =>
+                  updateSelected({
+                    baseDsl: selectedObj.baseDsl || selectedObj.dsl.split('|>')[0].trim(),
+                    modifiers,
+                    dsl: compiledDsl,
+                  })
+                }
+                onPreviewDsl={(dsl) => {
+                  setPipeDsl(dsl);
+                  void (async () => {
+                    const data = await callMcp(
+                      'axm_export_model',
+                      { dsl, format: 'glb', output: 'modified_preview.glb' },
+                      'Building Modified Mesh in Native Engine...',
+                    );
+                    if (data?.download_url) {
+                      setActiveGlbUrl(`${data.download_url}?t=${Date.now()}`);
+                      if (data.topology) setTopology(data.topology);
+                      setStatusNotice({ kind: 'ok', text: `Modifier stack built (${data.topology?.tri_count || 0} tris, watertight: ${data.topology?.is_watertight}).` });
+                    }
+                  })();
+                }}
+              />
             </div>
           )}
 

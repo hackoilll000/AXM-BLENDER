@@ -157,6 +157,15 @@ inline EvaluatedSurface evaluate_material_texture(const TextureCache* cache, con
         out.roughness = 0.92f;
     }
 
+    // v9.0 Visual Shader Node Graph JSON evaluation
+    if (!mat.shader_graph_json.empty()) {
+        ShaderGraphOut sg = evaluate_shader_graph_json(mat.shader_graph_json, local_p, uv, out.albedo, out.roughness, mat.metallic);
+        if (sg.active) {
+            out.albedo = sg.albedo;
+            out.roughness = sg.roughness;
+        }
+    }
+
     // Real PNG/JPG/HDR texture map sampling via stb_image cache (UV or seamless triplanar blending)
     if (cache) {
         auto sample_triplanar = [&](const TextureImage* ti, const Vec3& wn) -> Vec4 {
@@ -243,11 +252,23 @@ struct FogSettings {
     int volumetric_steps = 10;          // 0 = analytic Beer-Lambert only; >0 = ray-marched god-rays
 };
 
+struct CameraCut {
+    float t_sec = 0.0f;
+    Vec3 eye{60, 42, 72};
+    Vec3 target{0, 12, 0};
+    float fov_deg = 38.0f;
+    float focal_length_mm = 0.0f;
+    std::string track_to;
+};
+
 struct SceneCameraConfig {
     Vec3 eye{60, 42, 72};
     Vec3 target{0, 12, 0};
     Vec3 up{0, 1, 0};
     float fov_deg = 38.0f;
+    float focal_length_mm = 0.0f;       // >0 converts 24mm vertical sensor height -> exact FOV
+    std::string track_to;               // optional object name to aim at dynamically
+    std::vector<CameraCut> cuts;        // optional multi-camera timeline switcher
     float aperture = 0.0f;              // lens diameter in scene units (0 = pinhole)
     float focus_distance = -1.0f;       // <=0 means distance from eye to target
     float shutter_open = 0.0f;          // relative shutter offset in seconds (e.g. -0.015)
@@ -360,6 +381,7 @@ struct Scene {
     float floor_y = 0.0f;
     bool show_floor = true;
     bool show_grid = true;
+    bool floor_shadow_catcher = false;
     Vec3 floor_color{0.11f, 0.12f, 0.15f};
     std::string hdri_env_map;
     SkyMode sky_mode = SkyMode::Studio;
@@ -950,10 +972,19 @@ inline Material read_material(const JsonValue& jm, const std::string& obj_name) 
     if (jm.has("metallic")) m.metallic = jm.get("metallic").as_f(m.metallic);
     if (jm.has("roughness")) m.roughness = jm.get("roughness").as_f(m.roughness);
     if (jm.has("clearcoat")) m.clearcoat = jm.get("clearcoat").as_f(m.clearcoat);
+    if (jm.has("clearcoat_roughness")) m.clearcoat_roughness = std::clamp(jm.get("clearcoat_roughness").as_f(m.clearcoat_roughness), 0.02f, 1.0f);
+    if (jm.has("sheen")) m.sheen = std::clamp(jm.get("sheen").as_f(m.sheen), 0.0f, 1.0f);
+    if (jm.has("anisotropy")) m.anisotropy = std::clamp(jm.get("anisotropy").as_f(m.anisotropy), 0.0f, 1.0f);
+    if (jm.has("opacity")) m.opacity = std::clamp(jm.get("opacity").as_f(m.opacity), 0.0f, 1.0f);
     if (jm.has("ior")) m.ior = jm.get("ior").as_f(m.ior);
     if (jm.has("transmission")) m.transmission = jm.get("transmission").as_f(m.transmission);
     if (jm.has("subsurface")) m.subsurface = std::clamp(jm.get("subsurface").as_f(m.subsurface), 0.0f, 1.0f);
     if (jm.has("subsurface_color")) m.subsurface_color = read_vec3(jm.get("subsurface_color"), m.subsurface_color);
+    if (jm.has("subsurface_radius")) m.subsurface_radius = read_vec3(jm.get("subsurface_radius"), m.subsurface_radius);
+    if (jm.has("volume_density")) m.volume_density = std::max(0.0f, jm.get("volume_density").as_f(m.volume_density));
+    if (jm.has("volume_emission")) m.volume_emission = std::max(0.0f, jm.get("volume_emission").as_f(m.volume_emission));
+    if (jm.has("shadow_catcher")) m.shadow_catcher = jm.get("shadow_catcher").as_b(false);
+    if (jm.has("shader_graph") && jm.get("shader_graph").is_str()) m.shader_graph_json = jm.get("shader_graph").as_s("");
     if (jm.has("emission")) m.emission = read_vec3(jm.get("emission"), m.emission);
     if (jm.has("emission_strength")) m.emission_strength = jm.get("emission_strength").as_f(m.emission_strength);
     if (jm.has("texture")) m.texture = jm.get("texture").as_s("none");
@@ -991,6 +1022,7 @@ inline Scene load_scene_from_json(const JsonValue& root, bool run_physics_if_pre
     sc.floor_y = root.get("floor_y").as_f(0.0f);
     sc.show_floor = root.has("show_floor") ? root.get("show_floor").as_b(true) : true;
     sc.show_grid = root.has("show_grid") ? root.get("show_grid").as_b(true) : true;
+    sc.floor_shadow_catcher = root.has("shadow_catcher") ? root.get("shadow_catcher").as_b(false) : false;
     if (root.has("floor_color")) sc.floor_color = scene_io_detail::read_vec3(root.get("floor_color"), sc.floor_color);
     if (root.has("hdri_env_map")) sc.hdri_env_map = root.get("hdri_env_map").as_s("");
     if (root.has("sky")) sc.sky_mode = parse_sky_mode(root.get("sky").as_s("studio"));
@@ -1042,6 +1074,32 @@ inline Scene load_scene_from_json(const JsonValue& root, bool run_physics_if_pre
         sc.camera.target = scene_io_detail::read_vec3(jc.get("target"), sc.camera.target);
         sc.camera.up = scene_io_detail::read_vec3(jc.get("up"), sc.camera.up);
         sc.camera.fov_deg = jc.get("fov").as_f(jc.get("fov_deg").as_f(38.0f));
+        sc.camera.focal_length_mm = jc.get("focal_length_mm").as_f(0.0f);
+        if (sc.camera.focal_length_mm > 1.0f) {
+            float fl = std::clamp(sc.camera.focal_length_mm, 12.0f, 300.0f);
+            sc.camera.fov_deg = 2.0f * std::atan(12.0f / fl) * 180.0f / static_cast<float>(PI);
+        }
+        sc.camera.track_to = jc.get("track_to").as_s("");
+        if (jc.has("cuts") && jc.get("cuts").is_arr()) {
+            for (const auto& jcut : jc.get("cuts").arr) {
+                if (!jcut.is_obj()) continue;
+                CameraCut cut;
+                cut.t_sec = jcut.get("t").as_f(0.0f);
+                cut.eye = scene_io_detail::read_vec3(jcut.get("eye"), sc.camera.eye);
+                cut.target = scene_io_detail::read_vec3(jcut.get("target"), sc.camera.target);
+                cut.fov_deg = jcut.get("fov").as_f(sc.camera.fov_deg);
+                cut.focal_length_mm = jcut.get("focal_length_mm").as_f(0.0f);
+                if (cut.focal_length_mm > 1.0f) {
+                    float fl = std::clamp(cut.focal_length_mm, 12.0f, 300.0f);
+                    cut.fov_deg = 2.0f * std::atan(12.0f / fl) * 180.0f / static_cast<float>(PI);
+                }
+                cut.track_to = jcut.get("track_to").as_s("");
+                sc.camera.cuts.push_back(cut);
+            }
+            std::sort(sc.camera.cuts.begin(), sc.camera.cuts.end(), [](const CameraCut& a, const CameraCut& b) {
+                return a.t_sec < b.t_sec;
+            });
+        }
         sc.camera.aperture = std::max(0.0f, jc.get("aperture").as_f(0.0f));
         sc.camera.focus_distance = jc.get("focus_distance").as_f(jc.get("focus").as_f(-1.0f));
         sc.camera.shutter_open = jc.get("shutter_open").as_f(0.0f);

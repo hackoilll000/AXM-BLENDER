@@ -27,6 +27,7 @@ export interface StudioViewportHandle {
   exportSelectedObj: () => { filename: string; text: string } | null;
   getCameraSnapshot: () => { eye: [number, number, number]; target: [number, number, number] };
   setCameraPreset: (preset: 'front' | 'side' | 'top' | 'iso') => void;
+  setCameraExact: (eye: [number, number, number], target: [number, number, number]) => void;
   clearActiveGlb: () => void;
 }
 
@@ -36,6 +37,7 @@ interface StudioViewportProps {
   onSelectObject: (id: string | null) => void;
   mode: InteractionMode;
   wireframe: boolean;
+  showGrid?: boolean;
   brush: SculptBrushKind;
   brushRadius: number;
   brushStrength: number;
@@ -83,6 +85,7 @@ export const StudioViewport = React.forwardRef<StudioViewportHandle, StudioViewp
     onSelectObject,
     mode,
     wireframe,
+    showGrid = true,
     brush,
     brushRadius,
     brushStrength,
@@ -136,6 +139,7 @@ export const StudioViewport = React.forwardRef<StudioViewportHandle, StudioViewp
   const mixerRef = useRef<THREE.AnimationMixer | null>(null);
   const animClipsRef = useRef<THREE.AnimationClip[]>([]);
   const brushRingRef = useRef<THREE.Mesh | null>(null);
+  const gridRef = useRef<THREE.GridHelper | null>(null);
 
   const undoStackRef = useRef<UndoEntry[]>([]);
   const redoStackRef = useRef<UndoEntry[]>([]);
@@ -241,6 +245,15 @@ export const StudioViewport = React.forwardRef<StudioViewportHandle, StudioViewp
       else if (preset === 'side') cam.position.set(10, 2, 0);
       else if (preset === 'top') cam.position.set(0, 12, 0.01);
       else cam.position.set(7.5, 5.2, 8.5);
+      ctrl.update();
+      requestRenderRef.current();
+    },
+    setCameraExact(eye: [number, number, number], target: [number, number, number]) {
+      const cam = cameraRef.current;
+      const ctrl = controlsRef.current;
+      if (!cam || !ctrl) return;
+      cam.position.set(eye[0], eye[1], eye[2]);
+      ctrl.target.set(target[0], target[1], target[2]);
       ctrl.update();
       requestRenderRef.current();
     },
@@ -361,6 +374,8 @@ export const StudioViewport = React.forwardRef<StudioViewportHandle, StudioViewp
     gridMat.polygonOffset = true;
     gridMat.polygonOffsetFactor = -1;
     gridMat.polygonOffsetUnits = -1;
+    grid.visible = showGrid;
+    gridRef.current = grid;
     scene.add(grid);
 
     const floorGeo = new THREE.CircleGeometry(35, 48);
@@ -729,7 +744,7 @@ export const StudioViewport = React.forwardRef<StudioViewportHandle, StudioViewp
         meshMetaRef.current.set(obj.id, { type: obj.type, subdivisions: obj.subdivisions, adj });
       }
 
-      mesh.visible = !showingGlb;
+      mesh.visible = !showingGlb && obj.visible !== false;
       mesh.position.set(...obj.position);
       mesh.rotation.set(
         THREE.MathUtils.degToRad(obj.rotation[0]),
@@ -788,6 +803,14 @@ export const StudioViewport = React.forwardRef<StudioViewportHandle, StudioViewp
     }
     requestRenderRef.current();
   }, [fog]);
+
+  // Sync ground grid visibility
+  useEffect(() => {
+    if (gridRef.current) {
+      gridRef.current.visible = showGrid;
+      requestRenderRef.current();
+    }
+  }, [showGrid]);
 
   // Load real baked GLB from native engine when activeGlbUrl changes
   useEffect(() => {
