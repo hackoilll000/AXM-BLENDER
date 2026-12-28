@@ -2,6 +2,8 @@ node_modules/
 build/
 dist/
 coverage/
+outputs/
+axm-blender-cli
 .DS_Store
 *.log
 .env*

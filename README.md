@@ -1,80 +1,108 @@
-# AXM-BLENDER Studio & Native CAD Engine v8.0
+# AXM-BLENDER Studio & Native CAD Engine v9.0.0
 
-![AXM-BLENDER Banner](https://img.shields.io/badge/AXM--BLENDER-v8.0--Agentic--Vision-orange?style=for-the-badge&logo=blender)
+![AXM-BLENDER Banner](https://img.shields.io/badge/AXM--BLENDER-v9.0.0--Agentic--Vision-orange?style=for-the-badge&logo=blender)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.0%2B-blue?logo=typescript)](https://www.typescriptlang.org/)
 [![Vite](https://img.shields.io/badge/Vite-8.3-purple?logo=vite)](https://vitejs.dev/)
 
-**AXM-BLENDER v8.0 ("Agentic Vision + Live Studio Edition")** is a dual-mode 3D engine designed equally for ultra-fast human interaction and AI agents that can visually and spatially SEE inside the 3D scene. Features multi-pass AI vision (`--pass beauty|annotated|object_id|depth|normal|wireframe`), spatial scene critic (`--inspect-scene`), screen raycasting (`--raycast`), persistent live scene sessions with Undo/Redo and SSE live sync (`/api/live/events`), true hole triangulation for 3D text, high-contrast technical wireframe mode, toggleable floor grid (`--no-grid`), fast raster glass transparency, rich procedural automotive/architectural PBR shaders, and motion-discontinuity clamped frame-gen.
+**AXM-BLENDER v9.0.0** combines a zero-GPU **C++20 + OpenMP** production rendering & CAD core (`native/`), a **23-tool** Express MCP server with persistent live sessions and SSE sync (`mcp/axm_mcp.ts`), an interactive **React + Three.js** Web Studio (`src/`), and **AXM-LANG** scripting bindings/prototypes (`axm-bindings/`).
+
+> **Architecture note:** The production rendering, BVH, physics, compositor, AI vision, and CAD geometry engine is implemented in **C++20 + OpenMP** (`native/`). `axm-bindings/` holds 29 AXM-LANG module prototypes and bindings (including `axm-bindings/io/kineta_export.axm`), while `native/axm_script.hpp` provides the lightweight built-in script runner.
 
 ---
 
 ## Verified Real Measurements (Zero-GPU CPU Container)
 
-Measured directly on this machine (`2` vCPU, OpenMP, `g++ -O3 -march=native -fopenmp -pthread -std=c++20 -s`, no GPU):
+Measured directly on this machine (`2` vCPU, `4 GB` RAM, OpenMP, `g++ 12.2.0 -O3 -std=c++20 -fopenmp -pthread -Wall -Wextra -s`, no GPU) via `./axm-blender-cli --benchmark`:
 
 | Metric / Workload | Measured Result |
 | :--- | :--- |
-| **Stripped Native Binary (`./axm-blender-cli`)** | **1.14 MiB** (1,191,688 bytes) |
-| **Cold Start (`--build box --topology`)** | **4.62 ms** min / **5.12 ms** avg |
-| **1,000 UV Spheres (480,000 triangles)** | **14.65 ms** |
-| **4-Op Pipe DSL (`box \|> bevel \|> shell \|> cut`)** | **1.24 ms** (`V=301`, `F=598`, watertight) |
-| **3D Extruded Text (`make_text_3d("AXM", 4.0, 0.8)`)** | **1.70 ms** (watertight, TrueType SFNT) |
-| **SDF Smooth Union (`sdf_smooth_union`)** | **31.94 ms** |
-| **Voronoi Mesh Fracture (`fracture(6)`)** | **2.73 ms** (all 6 shards watertight, `open_edges=0`) |
-| **60-Frame Physics + Swept Substeps + Sleep Damping** | **25.20 ms** |
-| **Half-Edge Manifold & Watertight Validator** | **0.35 ms** (`open=0`, `non_manifold=0`, `euler=2`) |
-| **SAH BVH Build (385 nodes) & 500k Ray Trace** | **0.41 ms** build / **6.55 MRays/s** (`500,000/500,000` hits) |
-| **640×480 8-SPP DoF Path Trace + Denoiser** | **971.45 ms** |
-| **Raster 1080p Frame Render (`--engine raster --upscale`)** | **229.92 ms** (`1920×1080` w/ ShadowCache + SSAO + SSR) |
-| **10,000 Instanced Meshes (`--engine raster --upscale`)** | **492.08 ms** (`2,903` visible, `7,098` culled, **126.6 MB** peak RSS) |
-| **Cinema 1080p60 Movie Preset (`--preset movie --upscale --cinema-bars --auto-sfx`)** | Verified `1920×1080 @ 60 fps` H.264 MP4 + AAC audio stream via `ffprobe` |
+| **Stripped Native Binary (`./axm-blender-cli`)** | **1,310,536 bytes** (**1.25 MiB**) |
+| **Cold Start (`--build box --topology`, 5 runs)** | **7.28 ms** min / **16.25 ms** avg |
+| **1,000 UV Spheres (480,000 triangles)** | **16.187 ms** |
+| **4-Op Pipe DSL (`V=301`, `F=598`, watertight)** | **1.435 ms** |
+| **CAD v3 Ops (all watertight)** | **0.126 ms** |
+| **3D Extruded Text (`text_watertight=true`)** | **1.937 ms** |
+| **SDF Smooth Union (`sdf_smooth_union`)** | **36.775 ms** |
+| **Voronoi Mesh Fracture (`fracture(6)`, all watertight)** | **3.885 ms** |
+| **60-Frame Physics (`physics_impacts_detected=1`)** | **29.789 ms** |
+| **Half-Edge Manifold & Watertight Validator** | **0.761 ms** (`manifold=true`, `watertight=true`) |
+| **SAH BVH Build (385 nodes)** | **1.697 ms** |
+| **BVH Ray Trace (500,000 / 500,000 hits)** | **169.274 ms** (**2.954 MRays/s**) |
+| **640×480 8-SPP Path Trace** | **1154.594 ms** |
+| **Raster 1080p Frame Render** | **275.252 ms** |
+| **Hybrid 1080p Frame Render** | **1277.324 ms** |
+| **10,000 Instanced Meshes (720p raster)** | **662.227 ms** (`2,903` visible, `7,098` culled) |
+| **Peak RSS (full benchmark suite)** | **129.660 MB** |
+| **Total Benchmark Elapsed** | **3634.847 ms** |
 
-Reproduce `--benchmark` anytime via `./axm-blender-cli --benchmark` or rebuild with `npm run build:native`.
+Reproduce anytime with `./axm-blender-cli --benchmark` or inspect the engine version with `./axm-blender-cli --version`.
 
 ---
 
-## v5.0 & v6.0 Capabilities
+## Core Capabilities (v9.0.0)
 
-1. **Hyper-Speed Rendering (`--engine hybrid|raster|pathtrace`, `--upscale`, `--preset movie`):**
-   - Tile-parallel EEVEE-style G-Buffer rasterizer (`native/scene_renderer.hpp`) with smooth vertex normals, frustum culling (`Frustum`), 3-level auto-LOD (`native/lod.hpp`), screen-space reflections/shadows, and 10k+ `SceneInstance` rendering under 46 MB RAM.
-   - Contrast-Adaptive 2× Upscaler (`upscale_hdr_2x`), half-res Gaussian Bloom, ACES Filmic tone mapping, vignette, FXAA, and 2.39:1 `--cinema-bars` (`native/compositor.hpp`).
-   - Temporal EMA reprojection (`TemporalHistory`) and `--preset movie` (`1920×1080 @ 60 fps`).
-2. **Skeletal Rigging, 3D Fluid Grid, Text/SVG & SDF Booleans:**
-   - Linear Blend Skinning (`SkeletonConfig`, up to 4 bone weights per vertex) + analytical 2-bone IK (`native/anim.hpp`).
-   - Eulerian 3D Voxel Fluid Fire/Smoke simulator (`FluidEmitterConfig`, trilinear volumetric ray march + blackbody flame emission).
-   - Built-in vector 3D Text (`text("AXM", depth, bevel)`), 2D SVG extrusion (`extrude_svg`), SDF smooth booleans (`sdf_smooth_union`, `sdf_smooth_sub`), and 3D noise displacement (`displace_noise`).
-3. **Unified Scene Exporters & AXM-LANG Scripting (`native/exporters.hpp`, `native/axm_script.hpp`):**
-   - `--export-glb`, `--export-stl`, `--export-obj`, and `--export-kineta` bake multi-object scenes, instances, and materials with `file_size > 0` verification.
-   - Execute procedural `.axm` geometry/scene scripts via `--axm-script <file.axm>` or MCP tool `axm_run_script`.
-4. **Interactive Three.js Web Studio & 13-Tool MCP Server (`src/`, `mcp/axm_mcp.ts`):**
-   - Engine mode switch (`hybrid` / `raster` / `pathtrace`), `2x Upscale`, `1080p60 Movie`, `2.39:1` cinema letterbox, WebGPU compute displacement probe/fallback (`src/utils/webgpuCompute.ts`), sculpt brushes, physics baking, and 13 native MCP tools (`shell: false`).
+1. **Multi-Pass AI Vision & Spatial Perception (`native/ai_vision.hpp`, `native/scene_renderer.hpp`):**
+   - `--pass <beauty|annotated|object_id|depth|normal|wireframe>`, `--aov <csv>`, `--inspect-scene`, `--raycast X,Y`, `--look-at <object_name>`, `--orbit-angles <csv>`, and `--no-grid`.
+2. **Hyper-Speed Rendering & Compositing (`native/scene_renderer.hpp`, `native/compositor.hpp`, `native/gpu_backend.hpp`):**
+   - Tile-parallel EEVEE-style G-Buffer rasterizer (`--engine raster|hybrid|pathtrace`), static shadow caching, frustum culling, 3-level auto-LOD (`native/lod.hpp`), 10k+ `SceneInstance` rendering, A-Trous edge-aware denoiser (`--denoise`), Contrast-Adaptive 2× upscaling (`--upscale`), Dual-Kawase bloom, ACES Filmic tone mapping, FXAA, 2.39:1 `--cinema-bars`, motion-discontinuity clamped `--frame-gen`, and runtime Vulkan probe with honest CPU fallback reporting.
+3. **CAD, Text/SVG, SDF, Modifiers, Physics & Rigging (`native/`):**
+   - Half-edge manifold & watertight validator, Pipe DSL (`|>`), TrueType SFNT 3D hole-triangulated text, SVG extrusion, SDF smooth booleans, v9 modifier stack (`native/modifiers_v9.hpp`), rigid-body physics (swept substeps >= 10), Voronoi shatter, PBD cloth, 3D voxel fluid fire/smoke, skeletal LBS + 2-bone IK (`native/anim.hpp`), and procedural 44.1 kHz WAV `--auto-sfx` synthesis.
+4. **Unified Exporters & Interop (`native/exporters.hpp`, `axm-bindings/io/kineta_export.axm`):**
+   - `--export-glb`, `--export-stl`, `--export-obj`, and `--export-kineta` bake single meshes or multi-object scenes with `file_size > 0` verification and KINETA v1.0 `3d_mesh` JSON layers.
+5. **Interactive Web Studio & 23-Tool MCP Server (`src/`, `mcp/axm_mcp.ts`):**
+   - Live SSE session sync (`/api/live/events` + `/api/live/sync`) with Undo/Redo, Outliner, Modifier Stack, Shader Graph, Playtest Walkthrough, Sculpt brushes, WebGPU probe/fallback (`src/utils/webgpuCompute.ts`), and 23 native MCP tools invoked safely via `execFile` (`shell: false`).
+
+---
+
+## Repository Layout
+
+- `native/` — Production C++20 + OpenMP rendering, CAD, physics, AI vision, and exporter headers (`main.cpp`).
+- `mcp/axm_mcp.ts` — 23-tool Express MCP server with live session Undo/Redo and SSE sync.
+- `src/` — React + TypeScript + Three.js interactive Studio workbench.
+- `scenes/` — Built-in `.axmscene` sample scenes (`cinema_vfx_v4.axmscene`, `turbine_studio.axmscene`).
+- `axm-bindings/` — 29 AXM-LANG module prototypes/bindings (including `io/kineta_export.axm`).
+- `docs/` — Technical specifications (`docs/AXM_BLENDER_AI_SPEC.md`).
+- `scripts/build.sh` & `Makefile` — Reproducible zero-warning build into `build/axm-blender-cli`.
 
 ---
 
 ## Quickstart
 
 ```bash
-# Build the native C++20 engine binary
+# Build native C++20 engine into build/axm-blender-cli (0 warnings under -Wall -Wextra)
+bash scripts/build.sh
+# or: make
+# or build directly to ./axm-blender-cli in project root:
 npm run build:native
 
-# Run real measured v6.0 benchmarks
+# Verify version and run measured benchmarks
+./axm-blender-cli --version
 ./axm-blender-cli --benchmark
 
-# Render 1080p60 cinema movie with hybrid engine, 2x upscaling & 2.39:1 cinema bars
+# Render AI vision passes (beauty | annotated | object_id | depth | normal | wireframe)
 ./axm-blender-cli \
   --scene scenes/cinema_vfx_v4.axmscene \
-  --simulate-physics \
-  --preset movie --engine hybrid --upscale --cinema-bars \
-  --frames 60 --render-video outputs/cinema_v6.mp4
+  --engine raster --pass annotated \
+  --width 960 --height 540 --samples 1 \
+  --render outputs/annotated.png
 
-# Execute a procedural .axm script and export verified GLB
-./axm-blender-cli --axm-script path/to/model.axm --topology --export-glb outputs/script.glb
+# Inspect scene framing & raycast screen center
+./axm-blender-cli --scene scenes/cinema_vfx_v4.axmscene --inspect-scene
+./axm-blender-cli --scene scenes/cinema_vfx_v4.axmscene --raycast 0.5,0.5
 
-# Start the web studio & 13-tool MCP server
+# Build beveled 3D text, validate topology & export KINETA v1.0 JSON
+./axm-blender-cli \
+  --pipe 'text("AXM 9", 4.0, 0.8) |> bevel(0.15, 2, edges(all))' \
+  --ground --topology \
+  --export-kineta outputs/axm_text.kineta.json
+
+# Start the Web Studio & 23-tool MCP server
 npm install
 npm run dev
 ```
 
 ## License
-Distributed under the Apache 2.0 License. See `LICENSE` for more information.
+
+Distributed under the Apache License 2.0. See [`LICENSE`](LICENSE) for the full text.
+Copyright 2026 Ayush Mondal.

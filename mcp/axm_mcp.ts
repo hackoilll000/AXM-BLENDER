@@ -1,5 +1,5 @@
 /**
- * AXM-BLENDER v8.0 Agentic Vision + Live Studio MCP Server (`mcp/axm_mcp.ts`)
+ * AXM-BLENDER v9.0.0 Agentic Vision + Live Studio MCP Server (`mcp/axm_mcp.ts`)
  * Persistent live scene session, undo/redo history stack, SSE live sync (`/api/live/events` + `/api/live/sync`),
  * full `/api/scenes` endpoints, strict path/extension sanitization, and AI vision perception tools
  * backed by the real compiled native binary (`./axm-blender-cli`) via execFile (shell: false).
@@ -27,11 +27,19 @@ const ALLOWED_SCRIPT_EXTS = new Set(['.axm']);
 const ALLOWED_SCENE_EXTS = new Set(['.axmscene', '.json']);
 
 const WORKSPACE_ROOT = process.cwd();
-const BINARY_PATH = path.resolve(WORKSPACE_ROOT, 'axm-blender-cli');
+const ROOT_BINARY_PATH = path.resolve(WORKSPACE_ROOT, 'axm-blender-cli');
+const BUILD_BINARY_PATH = path.resolve(WORKSPACE_ROOT, 'build', 'axm-blender-cli');
 const OUTPUTS_DIR = path.resolve(WORKSPACE_ROOT, 'outputs');
 const SCENES_DIR = path.resolve(WORKSPACE_ROOT, 'scenes');
 const ASSETS_DIR = path.resolve(WORKSPACE_ROOT, 'assets');
-const AXM_DIR = path.resolve(WORKSPACE_ROOT, 'axm-blender');
+const AXM_BINDINGS_DIR = path.resolve(WORKSPACE_ROOT, 'axm-bindings');
+const AXM_LEGACY_DIR = path.resolve(WORKSPACE_ROOT, 'axm-blender');
+
+function resolveBinaryPath(): string {
+  if (fs.existsSync(ROOT_BINARY_PATH)) return ROOT_BINARY_PATH;
+  if (fs.existsSync(BUILD_BINARY_PATH)) return BUILD_BINARY_PATH;
+  return ROOT_BINARY_PATH;
+}
 
 function ensureOutputsDir() {
   if (!fs.existsSync(OUTPUTS_DIR)) {
@@ -71,9 +79,10 @@ function safeWorkspaceInputPath(rawPath: unknown, allowedExts: Set<string>, labe
     resolved.startsWith(OUTPUTS_DIR + path.sep) ||
     resolved.startsWith(SCENES_DIR + path.sep) ||
     resolved.startsWith(ASSETS_DIR + path.sep) ||
-    resolved.startsWith(AXM_DIR + path.sep);
+    resolved.startsWith(AXM_BINDINGS_DIR + path.sep) ||
+    resolved.startsWith(AXM_LEGACY_DIR + path.sep);
   if (!inAllowedDir) {
-    throw new Error(`Path "${trimmed}" must stay inside outputs/, scenes/, assets/, or axm-blender/`);
+    throw new Error(`Path "${trimmed}" must stay inside outputs/, scenes/, assets/, or axm-bindings/`);
   }
   const ext = path.extname(resolved).toLowerCase();
   if (!allowedExts.has(ext)) {
@@ -171,10 +180,11 @@ function buildSourceArgs(args: Record<string, unknown>): string[] {
 }
 
 async function runCli(cliArgs: string[], timeoutMs = 180_000): Promise<Record<string, unknown>> {
-  if (!fs.existsSync(BINARY_PATH)) {
-    throw new Error('Native binary axm-blender-cli not found in project root');
+  const binaryPath = resolveBinaryPath();
+  if (!fs.existsSync(binaryPath)) {
+    throw new Error('Native binary axm-blender-cli not found in project root or build/');
   }
-  const { stdout } = await execFileAsync(BINARY_PATH, cliArgs, {
+  const { stdout } = await execFileAsync(binaryPath, cliArgs, {
     cwd: WORKSPACE_ROOT,
     timeout: timeoutMs,
     maxBuffer: 16 * 1024 * 1024,
@@ -321,7 +331,7 @@ export const MCP_TOOLS = [
 
 export function registerAxmMcpServer(app: express.Express) {
   app.get('/api/mcp/tools', (_req, res) => {
-    res.json({ success: true, version: '8.0', engine: 'axm-blender-cli', tools: MCP_TOOLS });
+    res.json({ success: true, version: '9.0.0', engine: 'axm-blender-cli', tools: MCP_TOOLS });
   });
 
   app.get('/api/scenes', (_req, res) => {
@@ -655,7 +665,7 @@ export function registerAxmMcpServer(app: express.Express) {
         const preset = ALLOWED_PRESETS.has(presetRaw) ? presetRaw : 'youtube';
         const title = sanitizeText(args.title, 'AXM-BLENDER 3D', 48);
         const subtitle = sanitizeText(args.subtitle, 'AGENTIC VISION STUDIO', 64);
-        const badge = sanitizeText(args.badge, 'V8.0', 16);
+        const badge = sanitizeText(args.badge, 'V9.0.0', 16);
         const samples = clampInt(args.samples, 8, 1, 64);
         const cliArgs = [
           ...buildSourceArgs(args),
@@ -674,7 +684,7 @@ export function registerAxmMcpServer(app: express.Express) {
       if (tool === 'axm_render_video' || tool === 'axm_render_cinema_video') {
         const isCinema = tool === 'axm_render_cinema_video';
         const sceneFile = resolveScenePathArg(args, 'temp_video_scene.axmscene');
-        const outPath = safeOutputPath(args.output, isCinema ? 'cinema_v8.mp4' : 'turntable.mp4', '.mp4');
+        const outPath = safeOutputPath(args.output, isCinema ? 'cinema_v9.mp4' : 'turntable.mp4', '.mp4');
         const engine = typeof args.engine === 'string' && ALLOWED_ENGINES.has(args.engine.trim().toLowerCase())
           ? args.engine.trim().toLowerCase()
           : (isCinema ? 'raster' : 'hybrid');
@@ -737,5 +747,5 @@ export function registerAxmMcpServer(app: express.Express) {
     }
   });
 
-  console.log('[AXM MCP Server] Registered v8.0 Agentic Vision + Live Studio session server, /api/scenes, and SSE sync.');
+  console.log('[AXM MCP Server] Registered v9.0.0 Agentic Vision + Live Studio session server, /api/scenes, and SSE sync.');
 }

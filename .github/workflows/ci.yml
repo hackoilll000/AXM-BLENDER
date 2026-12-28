@@ -7,7 +7,7 @@ on:
     branches: [ main, master ]
 
 jobs:
-  build:
+  native-and-web:
     runs-on: ubuntu-latest
 
     steps:
@@ -18,11 +18,32 @@ jobs:
       with:
         node-version: 20
 
-    - name: Install Dependencies
+    - name: Build Native C++20 Engine (Zero-Warning Gate)
+      run: |
+        mkdir -p build outputs
+        g++ -std=c++20 -O3 -fopenmp -pthread -Wall -Wextra -Werror -s native/main.cpp -ldl -o build/axm-blender-cli
+        chmod +x build/axm-blender-cli
+        ls -lh build/axm-blender-cli
+
+    - name: Native CLI & Agentic Vision Smoke Tests
+      run: |
+        ./build/axm-blender-cli --version
+        ./build/axm-blender-cli --scene scenes/cinema_vfx_v4.axmscene --engine raster --pass beauty --width 320 --height 180 --samples 1 --render outputs/ci_beauty.png
+        ./build/axm-blender-cli --scene scenes/cinema_vfx_v4.axmscene --engine raster --pass annotated --width 320 --height 180 --samples 1 --render outputs/ci_annotated.png
+        ./build/axm-blender-cli --scene scenes/cinema_vfx_v4.axmscene --engine raster --pass object_id --width 320 --height 180 --samples 1 --render outputs/ci_id.png
+        ./build/axm-blender-cli --scene scenes/cinema_vfx_v4.axmscene --engine raster --pass depth --width 320 --height 180 --samples 1 --render outputs/ci_depth.png
+        ./build/axm-blender-cli --scene scenes/cinema_vfx_v4.axmscene --engine raster --pass normal --width 320 --height 180 --samples 1 --render outputs/ci_normal.png
+        ./build/axm-blender-cli --scene scenes/cinema_vfx_v4.axmscene --engine raster --pass wireframe --width 320 --height 180 --samples 1 --render outputs/ci_wire.png
+        ./build/axm-blender-cli --scene scenes/cinema_vfx_v4.axmscene --inspect-scene > outputs/ci_inspect.json
+        ./build/axm-blender-cli --scene scenes/cinema_vfx_v4.axmscene --raycast 0.5,0.5 > outputs/ci_raycast.json
+        ./build/axm-blender-cli --pipe 'text("AXM 9", 4.0, 0.8) |> bevel(0.15, 2, edges(all))' --ground --topology --export-kineta outputs/ci_text.kineta.json
+        ./build/axm-blender-cli --scene scenes/cinema_vfx_v4.axmscene --simulate-physics --frames 12 --export-glb outputs/ci_scene.glb --export-kineta outputs/ci_scene.kineta.json
+
+    - name: Install Web & MCP Dependencies
       run: npm install
 
-    - name: TypeScript Typecheck & Lint
+    - name: TypeScript Typecheck & Lint (src + mcp)
       run: npm run lint
 
-    - name: Build Application
+    - name: Build Studio Web App
       run: npm run build

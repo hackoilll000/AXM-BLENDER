@@ -1,16 +1,17 @@
-# AXM-BLENDER v7.0 LLM & Agent Reference (`llms.txt`)
+# AXM-BLENDER v9.0.0 LLM & Agent Reference (`llms.txt`)
 
-AXM-BLENDER v7.0 ("Hyper-Cinema Edition") combines a zero-GPU C++20 native CAD + TrueType SFNT text/SVG modeling + physical sky / triplanar PBR + skeletal/fluid/physics/VFX + Hybrid/Raster/PathTrace cinema rendering engine (`./axm-blender-cli`, 1.14 MiB, 4.6 ms cold start), a 13-tool MCP server (`mcp/axm_mcp.ts`), AXM-LANG modules (`axm-blender/`), and a React + Three.js sculpting & studio workbench (`src/`).
+AXM-BLENDER v9.0.0 combines a zero-GPU C++20 + OpenMP native CAD, TrueType SFNT 3D text/SVG, physical sky / triplanar PBR, skeletal/fluid/physics/VFX, multi-pass AI vision, and Hybrid/Raster/PathTrace cinema engine (`./axm-blender-cli` or `build/axm-blender-cli`, 1,310,536 bytes / 1.25 MiB stripped, 7.28 ms min cold start), a 23-tool MCP server (`mcp/axm_mcp.ts`) with live SSE session sync & Undo/Redo, AXM-LANG module bindings/prototypes (`axm-bindings/`), and a React + Three.js studio workbench (`src/`).
 
 ## Native Engine Headers (`native/`)
 - `native/math3d.hpp`: Vec2, Vec3, Vec4, Vec3d, Quat, Mat4, Ray, AABB, Frustum.
 - `native/mesh.hpp`: Mesh (`uvs`, `smooth_normals`, `skin_joints`, `skin_weights`), Material, half-edge manifold & watertightness validator (`check_topology`).
-- `native/geometry.hpp`, `native/cad_ops.hpp`, `native/text_svg.hpp`, `native/sdf.hpp`: Watertight primitives, `apply_bevel`, `apply_shell`, BSP CSG, `make_extrude`, `make_revolve`, `make_sweep`, `make_text_3d` (TrueType SFNT font parser & triangulation), `extrude_svg`, SDF smooth booleans, and 3D noise displacement.
+- `native/geometry.hpp`, `native/cad_ops.hpp`, `native/text_svg.hpp`, `native/sdf.hpp`, `native/modifiers_v9.hpp`: Watertight primitives, `apply_bevel`, `apply_shell`, BSP CSG, `make_extrude`, `make_revolve`, `make_sweep`, `make_text_3d` (TrueType SFNT with hole triangulation), `extrude_svg`, SDF smooth booleans, 3D noise displacement, and v9 modifier stack.
+- `native/ai_vision.hpp`: Multi-pass AI perception (`beauty`, `annotated`, `object_id`, `depth`, `normal`, `wireframe`), `--inspect-scene` spatial report, `--raycast`, and `--look-at` contact sheets.
 - `native/lod.hpp`: 3-level auto-LOD spatial clustering decimator.
 - `native/importers.hpp`, `native/textures.hpp`, `native/stb_image.h`: `.obj`, `.stl`, `.glb` importers, PNG/HDR textures, and HDRI loader.
 - `native/dsl.hpp`: Forma-style Pipe DSL (`|>`) supporting Nishita physical sky (`--sky studio|sun|night`), triplanar PBR, text, SDF, physics, and materials.
-- `native/physics.hpp`: Rigid-body dynamics (swept substeps >=10 + resting sleep damping), Voronoi shatter, PBD cloth, 3D voxel fluid grid, and particle VFX.
+- `native/physics.hpp`: Rigid-body dynamics (swept substeps >= 10 + resting sleep damping), Voronoi shatter, PBD cloth, 3D voxel fluid grid, and particle VFX.
 - `native/anim.hpp`: Keyframe evaluator, analytical 2-bone IK solver, Catmull-Rom spline easing, smooth_damp_vec3, and Linear Blend Skinning.
-- `native/compositor.hpp` & `native/gpu_backend.hpp`: ACES Filmic tone mapping, Dual-Kawase bloom pyramid, FXAA, 2.39:1 cinema bars, 2× Contrast-Adaptive Upscaler (`upscale_hdr_2x`), and runtime Vulkan probe with software-fallback rejection.
-- `native/axm_script.hpp`: AXM-LANG script runner (`--axm-script`).
-- `native/scene.hpp`, `native/pathtracer.hpp`, `native/scene_renderer.hpp`, `native/exporters.hpp`: TLAS+BLAS path tracer (GGX VNDF + MIS), Hybrid/Raster G-Buffer renderer (`--engine hybrid|raster|pathtrace`), static shadow map caching (`ShadowCache`), 10k+ `SceneInstance` rendering, temporal reprojection (`SVGF`), motion vectors + `--frame-gen`, procedural 44.1 kHz WAV `--auto-sfx` synthesis, `ffmpeg` 1080p60 MP4 export, and unified multi-object `.glb`/`.stl`/`.obj`/`.kineta.json` exporters.
+- `native/compositor.hpp` & `native/gpu_backend.hpp`: A-Trous edge-aware denoiser, ACES Filmic tone mapping, Dual-Kawase bloom pyramid, FXAA, 2.39:1 cinema bars, 2x Contrast-Adaptive Upscaler (`upscale_hdr_2x`), and runtime Vulkan probe with honest CPU fallback reporting.
+- `native/axm_script.hpp`: Lightweight AXM-LANG script runner (`--axm-script`).
+- `native/scene.hpp`, `native/pathtracer.hpp`, `native/scene_renderer.hpp`, `native/exporters.hpp`: TLAS+BLAS path tracer (GGX VNDF + MIS), Hybrid/Raster G-Buffer renderer (`--engine hybrid|raster|pathtrace`), static shadow map caching (`ShadowCache`), 10k+ `SceneInstance` rendering, temporal reprojection, motion vectors + `--frame-gen`, procedural 44.1 kHz WAV `--auto-sfx` synthesis, `ffmpeg` MP4 export, and unified multi-object `.glb`/`.stl`/`.obj`/`.kineta.json` exporters.

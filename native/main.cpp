@@ -116,9 +116,11 @@ static Vec3 parse_vec3_csv(const std::string& s, const char* flag) {
     return {vals[0], vals[1]};
 }
 
+static constexpr const char* AXM_BLENDER_VERSION = "9.0.0";
+
 static void print_usage() {
     std::cerr
-        << "AXM-BLENDER v9.0 Full Studio + Agentic Vision Engine CLI\n"
+        << "AXM-BLENDER v" << AXM_BLENDER_VERSION << " Full Studio + Agentic Vision Engine CLI\n"
         << "Usage:\n"
         << "  axm-blender-cli --scene <file.axmscene|json> [options]\n"
         << "  axm-blender-cli --axm-script <file.axm> [options]\n"
@@ -395,8 +397,8 @@ static int run_benchmark(const char* argv0) {
     std::cout << std::fixed << std::setprecision(3)
               << "{\n"
               << "  \"success\": true,\n"
-              << "  \"version\": \"9.0\",\n"
-              << "  \"engine_version\": \"9.0\",\n"
+              << "  \"version\": \"" << AXM_BLENDER_VERSION << "\",\n"
+              << "  \"engine_version\": \"" << AXM_BLENDER_VERSION << "\",\n"
               << "  \"binary_bytes\": " << bin_bytes << ",\n"
               << "  \"compute_backend\": \"" << json_escape(gpu.info.backend_name) << "\",\n"
               << "  \"compute_device\": \"" << json_escape(gpu.info.device_name) << "\",\n"
@@ -568,7 +570,7 @@ static int run_scene_mode(Scene& sc, double load_ms,
             verify_written_file(out_render, "Look-at contact sheet");
         }
         std::cout << std::fixed << std::setprecision(4)
-                  << "{\"success\":true,\"version\":\"9.0\",\"look_at\":\"" << json_escape(resolved_name)
+                  << "{\"success\":true,\"version\":\"" << AXM_BLENDER_VERSION << "\",\"look_at\":\"" << json_escape(resolved_name)
                   << "\",\"found\":" << (found ? "true" : "false")
                   << ",\"target_pos\":[" << target_pos.x << "," << target_pos.y << "," << target_pos.z << "]"
                   << ",\"width\":" << full_w << ",\"height\":" << full_h
@@ -631,8 +633,8 @@ static int run_scene_mode(Scene& sc, double load_ms,
     out << std::fixed << std::setprecision(4);
     out << "{\n"
         << "  \"success\": true,\n"
-        << "  \"version\": \"9.0\",\n"
-        << "  \"engine_version\": \"9.0\",\n"
+        << "  \"version\": \"" << AXM_BLENDER_VERSION << "\",\n"
+        << "  \"engine_version\": \"" << AXM_BLENDER_VERSION << "\",\n"
         << "  \"mode\": \"scene\",\n"
         << "  \"scene_name\": \"" << json_escape(sc.name) << "\",\n"
         << "  \"engine\": \"" << engine_name(cfg_tmpl.engine) << "\",\n"
@@ -873,7 +875,7 @@ int main(int argc, char** argv) {
     std::string preset = "youtube";
     std::string title = "AXM-BLENDER 3D";
     std::string subtitle = "AGENTIC VISION STUDIO";
-    std::string badge = "V9.0";
+    std::string badge = "V9.0.0";
 
     int width = 320, height = 240, samples = 8, bounces = 4, frames = 48, fps = 24;
     bool custom_size = false, custom_fps = false, custom_frames = false;
@@ -953,6 +955,10 @@ int main(int argc, char** argv) {
             else if (arg == "--bounces") bounces = std::stoi(need("--bounces"));
             else if (arg == "--frames") { frames = std::stoi(need("--frames")); custom_frames = true; }
             else if (arg == "--fps") { fps = std::stoi(need("--fps")); custom_fps = true; }
+            else if (arg == "--version" || arg == "-V") {
+                std::cout << "AXM-BLENDER v" << AXM_BLENDER_VERSION << "\n";
+                return 0;
+            }
             else if (arg == "--help" || arg == "-h") { print_usage(); return 0; }
             else throw std::runtime_error("Unknown argument: " + arg);
         } catch (const std::exception& e) {
@@ -1048,8 +1054,8 @@ int main(int argc, char** argv) {
         out << std::fixed << std::setprecision(4);
         out << "{\n"
             << "  \"success\": true,\n"
-            << "  \"version\": \"9.0\",\n"
-            << "  \"engine_version\": \"9.0\",\n"
+            << "  \"version\": \"" << AXM_BLENDER_VERSION << "\",\n"
+            << "  \"engine_version\": \"" << AXM_BLENDER_VERSION << "\",\n"
             << "  \"engine\": \"" << engine_name(engine) << "\",\n"
             << "  \"backend\": \"" << json_escape(gpu.info.backend_name) << "\",\n"
             << "  \"vulkan_software_skipped\": " << (gpu.info.vulkan_software_skipped ? "true" : "false") << ",\n"
