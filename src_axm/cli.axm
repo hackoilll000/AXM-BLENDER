@@ -1,0 +1,18 @@
+// AXM-BLENDER v10.0.0 — Pure AXM-LANG (0.5.1-beta) CLI Orchestrator
+
+module axm.blender.cli;
+
+extern fn axm_pool_create(threads: i32) -> ptr;
+extern fn axm_pool_destroy(pool: ptr) -> void;
+
+pub fn version() -> str {
+    return "10.0.0";
+}
+
+pub fn commands() -> [str; 12] {
+    return [
+        "doctor", "benchmark", "render", "video",
+        "contact-sheet", "check", "mcp", "play",
+        "preview", "gltf-test", "pool-stress", "sph-export",
+    ];
+}

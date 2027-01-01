@@ -1,0 +1,20 @@
+// AXM-BLENDER v10.0.0 — Pure AXM-LANG (0.5.1-beta) glTF 2.0 Character Rig Module
+// Binds to ISO C11 FFI: ffi/gltf_loader.h
+
+module axm.blender.rig;
+
+extern fn axm_gltf_run_self_test(fixture_path: str) -> ptr;
+
+pub struct RigSpec {
+    max_influences: i32,
+    morph_targets: bool,
+    interpolation: str,
+}
+
+pub fn default_rig_spec() -> RigSpec {
+    return RigSpec {
+        max_influences: 4,
+        morph_targets: true,
+        interpolation: "STEP|LINEAR|CUBICSPLINE",
+    };
+}

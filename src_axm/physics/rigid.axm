@@ -1,0 +1,18 @@
+// AXM-BLENDER v10.0.0 — Pure AXM-LANG (0.5.1-beta) Rigid-Body Impulse Solver Module
+// Binds to ISO C11 FFI: ffi/physics_c11.h
+
+module axm.blender.physics.rigid;
+
+extern fn axm_phys_init(w: ptr) -> void;
+extern fn axm_phys_step(w: ptr, dt: f32, substeps: i32) -> void;
+extern fn axm_phys_free(w: ptr) -> void;
+
+pub struct RigidConfig {
+    gravity_y: f32,
+    fixed_hz: i32,
+    substeps: i32,
+}
+
+pub fn default_config() -> RigidConfig {
+    return RigidConfig { gravity_y: -9.81, fixed_hz: 60, substeps: 8 };
+}

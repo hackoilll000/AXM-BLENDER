@@ -1,0 +1,65 @@
+// AXM-BLENDER v10.0.0 — Pure AXM-LANG (0.5.1-beta) Scene Graph Module
+// Binds to ISO C11 FFI: ffi/axm_renderer.h, ffi/axm_mesh.h
+
+module axm.blender.scene;
+
+extern fn axm_scene_init(sc: ptr) -> void;
+extern fn axm_scene_build_preset(sc: ptr, preset: i32, t_sec: f32, fluid: i32) -> void;
+extern fn axm_scene_auto_frame(sc: ptr, cfg: ptr) -> void;
+extern fn axm_scene_free(sc: ptr) -> void;
+
+pub enum ScenePreset {
+    Hero = 0,
+    Sph = 1,
+    Fracture = 2,
+    Cloth = 3,
+}
+
+pub enum SkyMode {
+    Studio = 0,
+    Sun = 1,
+    Night = 2,
+}
+
+pub struct Material {
+    albedo_r: f32,
+    albedo_g: f32,
+    albedo_b: f32,
+    metallic: f32,
+    roughness: f32,
+    transmission: f32,
+    clearcoat: f32,
+    emission_strength: f32,
+}
+
+pub struct SceneNode {
+    name: str,
+    preset: ScenePreset,
+    position: [f32; 3],
+    rotation_deg: [f32; 3],
+    scale: [f32; 3],
+    material: Material,
+}
+
+pub fn default_material() -> Material {
+    return Material {
+        albedo_r: 0.85,
+        albedo_g: 0.87,
+        albedo_b: 0.90,
+        metallic: 0.0,
+        roughness: 0.35,
+        transmission: 0.0,
+        clearcoat: 0.0,
+        emission_strength: 0.0,
+    };
+}
+
+pub fn hero_scene_nodes() -> [SceneNode; 5] {
+    return [
+        SceneNode { name: "HeroSphere", preset: ScenePreset.Hero, position: [0.0, 0.25, 0.0], rotation_deg: [0.0, 0.0, 0.0], scale: [1.0, 1.0, 1.0], material: Material { albedo_r: 0.95, albedo_g: 0.56, albedo_b: 0.12, metallic: 0.88, roughness: 0.16, transmission: 0.0, clearcoat: 0.75, emission_strength: 0.0 } },
+        SceneNode { name: "GyroTorus", preset: ScenePreset.Hero, position: [0.0, 1.65, 0.0], rotation_deg: [28.0, 22.0, 16.0], scale: [1.0, 1.0, 1.0], material: Material { albedo_r: 0.84, albedo_g: 0.88, albedo_b: 0.94, metallic: 0.96, roughness: 0.12, transmission: 0.0, clearcoat: 0.0, emission_strength: 0.0 } },
+        SceneNode { name: "JadeCone", preset: ScenePreset.Hero, position: [-3.1, 0.0, -0.7], rotation_deg: [0.0, 0.0, 0.0], scale: [1.0, 1.0, 1.0], material: Material { albedo_r: 0.10, albedo_g: 0.76, albedo_b: 0.52, metallic: 0.05, roughness: 0.14, transmission: 0.55, clearcoat: 0.0, emission_strength: 0.0 } },
+        SceneNode { name: "SdfBlend", preset: ScenePreset.Hero, position: [3.1, 0.0, -0.5], rotation_deg: [0.0, -24.0, 0.0], scale: [1.0, 1.0, 1.0], material: Material { albedo_r: 0.24, albedo_g: 0.58, albedo_b: 0.96, metallic: 0.35, roughness: 0.18, transmission: 0.0, clearcoat: 0.0, emission_strength: 0.0 } },
+        SceneNode { name: "TitleAXM10", preset: ScenePreset.Hero, position: [0.0, 0.0, 2.65], rotation_deg: [0.0, 0.0, 0.0], scale: [1.0, 1.0, 1.0], material: Material { albedo_r: 1.0, albedo_g: 0.78, albedo_b: 0.32, metallic: 0.92, roughness: 0.18, transmission: 0.0, clearcoat: 0.0, emission_strength: 0.45 } },
+    ];
+}

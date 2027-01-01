@@ -1,0 +1,30 @@
+// AXM-BLENDER v10.0.0 — Pure AXM-LANG (0.5.1-beta) SPH/PBF Fluid Module
+// Binds to ISO C11 FFI: ffi/sph_simd.h
+
+module axm.blender.physics.sph;
+
+extern fn axm_sph_create(count: i32, preset: i32) -> ptr;
+extern fn axm_sph_step(sys: ptr, pool: ptr) -> void;
+extern fn axm_sph_free(sys: ptr) -> void;
+
+pub enum FluidPreset {
+    Water = 0,
+    Lava = 1,
+    Honey = 2,
+    Mercury = 3,
+}
+
+pub struct FluidParams {
+    rest_density: f32,
+    viscosity: f32,
+    stiffness: f32,
+}
+
+pub fn preset_params(p: FluidPreset) -> FluidParams {
+    match p {
+        FluidPreset.Lava => return FluidParams { rest_density: 2800.0, viscosity: 2.2, stiffness: 180.0 },
+        FluidPreset.Honey => return FluidParams { rest_density: 1420.0, viscosity: 4.5, stiffness: 160.0 },
+        FluidPreset.Mercury => return FluidParams { rest_density: 13534.0, viscosity: 0.08, stiffness: 420.0 },
+        _ => return FluidParams { rest_density: 1000.0, viscosity: 0.18, stiffness: 220.0 },
+    }
+}

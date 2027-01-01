@@ -1,0 +1,23 @@
+// AXM-BLENDER v10.0.0 — Pure AXM-LANG (0.5.1-beta) MCP Server Descriptor
+// Mirrors the 22 native JSON-RPC 2.0 stdio tools in ffi/axm_mcp.c.
+
+module axm.blender.mcp;
+
+extern fn axm_mcp_serve_stdio(pool: ptr) -> i32;
+extern fn axm_mcp_tool_count() -> i32;
+
+pub fn protocol_version() -> str {
+    return "2024-11-05";
+}
+
+pub fn tool_names() -> [str; 22] {
+    return [
+        "scene.create", "scene.load", "scene.info",
+        "mesh.add", "mesh.text3d", "mesh.sdf_union",
+        "fluid.simulate", "fluid.export", "cloth.add",
+        "fracture.shatter", "rigid.step", "gltf.load",
+        "gltf.skin_test", "camera.spline", "camera.auto_frame",
+        "render.frame", "render.contact_sheet", "render.video",
+        "check.scene", "benchmark.run", "pool.stress", "doctor",
+    ];
+}

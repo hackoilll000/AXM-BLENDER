@@ -1,0 +1,15 @@
+// AXM-BLENDER v10.0.0 — Pure AXM-LANG (0.5.1-beta) Voronoi Fracture Module
+// Binds to ISO C11 FFI: ffi/axm_mesh.h
+
+module axm.blender.physics.fracture;
+
+extern fn axm_fracture_voronoi(mesh: ptr, shard_count: i32, seed: u32) -> ptr;
+
+pub struct FractureSpec {
+    shards: i32,
+    seed: u32,
+}
+
+pub fn default_fracture() -> FractureSpec {
+    return FractureSpec { shards: 14, seed: 42 };
+}

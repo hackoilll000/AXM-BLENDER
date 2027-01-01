@@ -1,0 +1,18 @@
+// AXM-BLENDER v10.0.0 — Pure AXM-LANG (0.5.1-beta) SAH BVH Module
+// Binds to ISO C11 FFI: ffi/axm_bvh.h
+
+module axm.blender.bvh;
+
+extern fn axm_bvh_init(bvh: ptr) -> void;
+extern fn axm_bvh_build(bvh: ptr) -> void;
+extern fn axm_bvh_free(bvh: ptr) -> void;
+
+pub struct BvhStats {
+    node_count: i32,
+    tri_count: i32,
+    sah_bins: i32,
+}
+
+pub fn default_bvh_config() -> BvhStats {
+    return BvhStats { node_count: 0, tri_count: 0, sah_bins: 8 };
+}

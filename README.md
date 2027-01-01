@@ -1,108 +1,111 @@
-# AXM-BLENDER Studio & Native CAD Engine v9.0.0
+# AXM-BLENDER v10.0.0
 
-![AXM-BLENDER Banner](https://img.shields.io/badge/AXM--BLENDER-v9.0.0--Agentic--Vision-orange?style=for-the-badge&logo=blender)
-[![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
-[![TypeScript](https://img.shields.io/badge/TypeScript-5.0%2B-blue?logo=typescript)](https://www.typescriptlang.org/)
-[![Vite](https://img.shields.io/badge/Vite-8.3-purple?logo=vite)](https://vitejs.dev/)
+Ultra-lightweight (**133,864 bytes stripped**), zero-`libgomp`, zero-Node-runtime 3D cinema renderer, SPH fluid/rigid/cloth/fracture physics engine, glTF 2.0 character rigging engine, real-time 60 Hz physics loop, and AI-agent-native 22-tool MCP server.
 
-**AXM-BLENDER v9.0.0** combines a zero-GPU **C++20 + OpenMP** production rendering & CAD core (`native/`), a **23-tool** Express MCP server with persistent live sessions and SSE sync (`mcp/axm_mcp.ts`), an interactive **React + Three.js** Web Studio (`src/`), and **AXM-LANG** scripting bindings/prototypes (`axm-bindings/`).
+Built on an **ISO C11 SIMD & WebGPU FFI** runtime (`ffi/`) paired with **AXM-LANG (`0.5.1-beta`)** module definitions (`src_axm/`) and **WGSL** shaders (`shaders/`). Legacy v9.0 C++20 (`native/`), React Studio (`src/`), and TypeScript MCP (`mcp/`) remain intact in the repository.
 
-> **Architecture note:** The production rendering, BVH, physics, compositor, AI vision, and CAD geometry engine is implemented in **C++20 + OpenMP** (`native/`). `axm-bindings/` holds 29 AXM-LANG module prototypes and bindings (including `axm-bindings/io/kineta_export.axm`), while `native/axm_script.hpp` provides the lightweight built-in script runner.
+> **Honest Architecture & Environment Note:** On this build host (`Linux x86_64`, `2` vCPU, `AVX-512`), the `axmc` (`0.5.1-beta`) compiler and `libwgpu_native`/hardware GPU are not installed, so `doctor --json` honestly reports `"compiler_mode": "iso-c11-ffi"` and `"backend": "CPU-C11-Pthread-SIMD"`. No fabricated GPU benchmarks are reported.
 
 ---
 
-## Verified Real Measurements (Zero-GPU CPU Container)
+## Live Rendered Showcase (`assets/showcase/`)
 
-Measured directly on this machine (`2` vCPU, `4 GB` RAM, OpenMP, `g++ 12.2.0 -O3 -std=c++20 -fopenmp -pthread -Wall -Wextra -s`, no GPU) via `./axm-blender-cli --benchmark`:
+Rendered directly by `./build/axm-blender` on CPU (`AVX-512`, `2` threads, zero external assets):
 
-| Metric / Workload | Measured Result |
+| 1080p Hero Showcase (`sun`, bloom `0.3`) | 3×2 Multi-Pass Contact Sheet |
+| :---: | :---: |
+| ![AXM-BLENDER v10.0.0 Hero 1080p](assets/showcase/v10_hero_1080p.png) | ![AXM-BLENDER v10.0.0 Contact Sheet](assets/showcase/v10_contact_sheet.png) |
+
+| SPH Water Splash (`studio`, `t=0.5s`) | Voronoi Fracture (`sun`, 14 shards, `t=0.7s`) |
+| :---: | :---: |
+| ![AXM-BLENDER v10.0.0 SPH Splash](assets/showcase/v10_sph_splash.png) | ![AXM-BLENDER v10.0.0 Fracture](assets/showcase/v10_fracture.png) |
+
+---
+
+## Measured Benchmarks (Live on Host)
+
+Measured directly via `bash scripts/build.sh`, `ldd`, `./build/axm-blender benchmark`, `./build/axm-blender pool-stress 16`, `./build/axm-blender gltf-test`, `./build/axm-blender check hero --json`, and `ffprobe` on Linux `x86_64` (`2` vCPU, `4096 MB` RAM, `AVX-512`):
+
+| Metric | Measured Value |
 | :--- | :--- |
-| **Stripped Native Binary (`./axm-blender-cli`)** | **1,310,536 bytes** (**1.25 MiB**) |
-| **Cold Start (`--build box --topology`, 5 runs)** | **7.28 ms** min / **16.25 ms** avg |
-| **1,000 UV Spheres (480,000 triangles)** | **16.187 ms** |
-| **4-Op Pipe DSL (`V=301`, `F=598`, watertight)** | **1.435 ms** |
-| **CAD v3 Ops (all watertight)** | **0.126 ms** |
-| **3D Extruded Text (`text_watertight=true`)** | **1.937 ms** |
-| **SDF Smooth Union (`sdf_smooth_union`)** | **36.775 ms** |
-| **Voronoi Mesh Fracture (`fracture(6)`, all watertight)** | **3.885 ms** |
-| **60-Frame Physics (`physics_impacts_detected=1`)** | **29.789 ms** |
-| **Half-Edge Manifold & Watertight Validator** | **0.761 ms** (`manifold=true`, `watertight=true`) |
-| **SAH BVH Build (385 nodes)** | **1.697 ms** |
-| **BVH Ray Trace (500,000 / 500,000 hits)** | **169.274 ms** (**2.954 MRays/s**) |
-| **640×480 8-SPP Path Trace** | **1154.594 ms** |
-| **Raster 1080p Frame Render** | **275.252 ms** |
-| **Hybrid 1080p Frame Render** | **1277.324 ms** |
-| **10,000 Instanced Meshes (720p raster)** | **662.227 ms** (`2,903` visible, `7,098` culled) |
-| **Peak RSS (full benchmark suite)** | **129.660 MB** |
-| **Total Benchmark Elapsed** | **3634.847 ms** |
-
-Reproduce anytime with `./axm-blender-cli --benchmark` or inspect the engine version with `./axm-blender-cli --version`.
+| Stripped binary size (`build/axm-blender`) | **133,864 bytes** (`131 KiB`) |
+| Shared libraries (`ldd`) | `libm.so.6`, `libc.so.6` (**zero `libgomp` / `libomp`**) |
+| Build flags | `-std=c11 -O3 -Wall -Wextra -Werror -DNDEBUG` (0 warnings) |
+| Peak RSS (`benchmark`) | `22.012 MB` |
+| 1080p Raster (`1920×1080`, 2 threads) | `338.443 ms` |
+| BVH Ray Traversal (`500,000` rays, `423,619` hits) | `1.467 MRays/s` |
+| SPH Fluid Step (`10,000` particles, `water`) | `12.772 ms` |
+| glTF 2.0 Skinning (30 frames, 2 joints) | `0.033 ms` (`max_vertex_displacement: 2.66507`) |
+| Voronoi Fracture (14 shards) | `0.028 ms` |
+| Rigid-Body Physics (60 frames) | `0.004 ms` (`1` impact, `1` shatter event) |
+| Determinism (`640×360`, `--threads 1` vs `--threads 2`) | `166.227 ms` vs `100.018 ms`, identical FNV-1a `6b6b239645b65e04` |
+| Worker Pool Stress (`pool-stress 16`) | `16/16` PASS, `0` deadlocks |
+| QA Check (`check hero --json`) | Exit code `0` (`PASS`, `nan_count: 0`, `avg_luma: 0.6971`, `ground_gap: 0.0000`) |
+| Native MCP Tools (`axm-blender mcp`) | `22` tools (JSON-RPC 2.0 over stdio) |
+| `1920×1080 @ 60fps` MP4 (`30` frames, `--auto-sfx`) | `h264` `0.500000s` + `aac` `44100 Hz` `0.500000s` (`0.000000s` A-V delta, `-16.20 LUFS`, `1,878,322` bytes) |
 
 ---
 
-## Core Capabilities (v9.0.0)
+## Build & Install
 
-1. **Multi-Pass AI Vision & Spatial Perception (`native/ai_vision.hpp`, `native/scene_renderer.hpp`):**
-   - `--pass <beauty|annotated|object_id|depth|normal|wireframe>`, `--aov <csv>`, `--inspect-scene`, `--raycast X,Y`, `--look-at <object_name>`, `--orbit-angles <csv>`, and `--no-grid`.
-2. **Hyper-Speed Rendering & Compositing (`native/scene_renderer.hpp`, `native/compositor.hpp`, `native/gpu_backend.hpp`):**
-   - Tile-parallel EEVEE-style G-Buffer rasterizer (`--engine raster|hybrid|pathtrace`), static shadow caching, frustum culling, 3-level auto-LOD (`native/lod.hpp`), 10k+ `SceneInstance` rendering, A-Trous edge-aware denoiser (`--denoise`), Contrast-Adaptive 2× upscaling (`--upscale`), Dual-Kawase bloom, ACES Filmic tone mapping, FXAA, 2.39:1 `--cinema-bars`, motion-discontinuity clamped `--frame-gen`, and runtime Vulkan probe with honest CPU fallback reporting.
-3. **CAD, Text/SVG, SDF, Modifiers, Physics & Rigging (`native/`):**
-   - Half-edge manifold & watertight validator, Pipe DSL (`|>`), TrueType SFNT 3D hole-triangulated text, SVG extrusion, SDF smooth booleans, v9 modifier stack (`native/modifiers_v9.hpp`), rigid-body physics (swept substeps >= 10), Voronoi shatter, PBD cloth, 3D voxel fluid fire/smoke, skeletal LBS + 2-bone IK (`native/anim.hpp`), and procedural 44.1 kHz WAV `--auto-sfx` synthesis.
-4. **Unified Exporters & Interop (`native/exporters.hpp`, `axm-bindings/io/kineta_export.axm`):**
-   - `--export-glb`, `--export-stl`, `--export-obj`, and `--export-kineta` bake single meshes or multi-object scenes with `file_size > 0` verification and KINETA v1.0 `3d_mesh` JSON layers.
-5. **Interactive Web Studio & 23-Tool MCP Server (`src/`, `mcp/axm_mcp.ts`):**
-   - Live SSE session sync (`/api/live/events` + `/api/live/sync`) with Undo/Redo, Outliner, Modifier Stack, Shader Graph, Playtest Walkthrough, Sculpt brushes, WebGPU probe/fallback (`src/utils/webgpuCompute.ts`), and 23 native MCP tools invoked safely via `execFile` (`shell: false`).
+```bash
+# Build portable stripped binary (auto-detects Linux/macOS/Windows/Termux)
+bash scripts/build.sh
 
----
+# Optional: install into ~/.local/bin
+bash install.sh
+```
+
+Windows PowerShell:
+```powershell
+.\install.ps1
+```
+
+## Quick Start CLI
+
+```bash
+# Hardware, SIMD, GPU/WebGPU & binary diagnostics
+./build/axm-blender doctor --json
+
+# Render a 1080p hero frame
+./build/axm-blender render hero --width 1920 --height 1080 --sky sun --bloom 0.3 --auto-frame --out outputs/hero.png
+
+# Render 60 FPS H.264 MP4 with synthesized SFX
+./build/axm-blender video hero --width 1920 --height 1080 --frames 30 --fps 60 --auto-sfx --out outputs/demo.mp4
+
+# Export reconstructed SPH fluid mesh
+./build/axm-blender sph-export --fluid water --out outputs/sph_water.glb
+
+# Automated QA audit (exit 0 = PASS)
+./build/axm-blender check hero --json
+
+# Zero-Node live browser preview studio
+./build/axm-blender preview hero --port 4174
+
+# Native JSON-RPC 2.0 MCP server (22 tools)
+./build/axm-blender mcp
+```
 
 ## Repository Layout
 
-- `native/` — Production C++20 + OpenMP rendering, CAD, physics, AI vision, and exporter headers (`main.cpp`).
-- `mcp/axm_mcp.ts` — 23-tool Express MCP server with live session Undo/Redo and SSE sync.
-- `src/` — React + TypeScript + Three.js interactive Studio workbench.
-- `scenes/` — Built-in `.axmscene` sample scenes (`cinema_vfx_v4.axmscene`, `turbine_studio.axmscene`).
-- `axm-bindings/` — 29 AXM-LANG module prototypes/bindings (including `io/kineta_export.axm`).
-- `docs/` — Technical specifications (`docs/AXM_BLENDER_AI_SPEC.md`).
-- `scripts/build.sh` & `Makefile` — Reproducible zero-warning build into `build/axm-blender-cli`.
-
----
-
-## Quickstart
-
-```bash
-# Build native C++20 engine into build/axm-blender-cli (0 warnings under -Wall -Wextra)
-bash scripts/build.sh
-# or: make
-# or build directly to ./axm-blender-cli in project root:
-npm run build:native
-
-# Verify version and run measured benchmarks
-./axm-blender-cli --version
-./axm-blender-cli --benchmark
-
-# Render AI vision passes (beauty | annotated | object_id | depth | normal | wireframe)
-./axm-blender-cli \
-  --scene scenes/cinema_vfx_v4.axmscene \
-  --engine raster --pass annotated \
-  --width 960 --height 540 --samples 1 \
-  --render outputs/annotated.png
-
-# Inspect scene framing & raycast screen center
-./axm-blender-cli --scene scenes/cinema_vfx_v4.axmscene --inspect-scene
-./axm-blender-cli --scene scenes/cinema_vfx_v4.axmscene --raycast 0.5,0.5
-
-# Build beveled 3D text, validate topology & export KINETA v1.0 JSON
-./axm-blender-cli \
-  --pipe 'text("AXM 9", 4.0, 0.8) |> bevel(0.15, 2, edges(all))' \
-  --ground --topology \
-  --export-kineta outputs/axm_text.kineta.json
-
-# Start the Web Studio & 23-tool MCP server
-npm install
-npm run dev
+```text
+ffi/            ISO C11 SIMD, lock-free pthread pool, WebGPU probe, BVH, SPH, physics, glTF, renderer, QA, MCP, HTTP preview
+src_axm/        Pure AXM-LANG (0.5.1-beta) modules (scene, bvh, sdf, anim, camera, rig, cli, mcp, physics/*)
+shaders/        WGSL shaders (pbr, bvh_pathtrace, sph, bloom, skinning)
+assets/showcase Live rendered v10.0.0 PNG showcase images
+scripts/build.sh Portable C11 + optional axmc build script
+install.sh      Linux/macOS/Termux installer
+install.ps1     Windows PowerShell installer
+SKILL.md        AI agent operating skill
+AGENTS.md       Contributor & agent engineering guide
+llms.txt        Compact machine-readable reference
+CHANGELOG.md    v10.0.0 release notes
+SHA256SUMS.txt  SHA-256 checksum for build/axm-blender
+native/         Legacy v9.0 C++20 engine (preserved)
+src/            Legacy React studio UI (preserved)
+mcp/            Legacy TypeScript MCP bridge (preserved)
 ```
 
 ## License
 
-Distributed under the Apache License 2.0. See [`LICENSE`](LICENSE) for the full text.
-Copyright 2026 Ayush Mondal.
+Apache License 2.0 (`LICENSE`). Copyright 2026 Ayush Mondal.

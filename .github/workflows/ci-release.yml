@@ -1,0 +1,81 @@
+name: CI & Release (AXM-BLENDER v10.0.0)
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact: axm-blender-linux-x86_64
+          - os: macos-latest
+            artifact: axm-blender-macos-arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ffmpeg (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
+      - name: Build AXM-BLENDER v10.0.0 (ISO C11, zero libgomp)
+        run: bash scripts/build.sh
+
+      - name: Verify binary size <= 1.5 MiB
+        run: |
+          BYTES=$(wc -c < build/axm-blender | tr -d ' ')
+          echo "Binary size: ${BYTES} bytes"
+          test "$BYTES" -le 1572864
+
+      - name: Verify diagnostics, determinism, pool stress, glTF, QA
+        run: |
+          ./build/axm-blender doctor --json
+          ./build/axm-blender pool-stress 16
+          ./build/axm-blender gltf-test
+          ./build/axm-blender check hero --json
+          H1=$(./build/axm-blender render hero --width 320 --height 180 --threads 1 --out outputs/ci_t1.png | python3 -c "import sys,json; print(json.load(sys.stdin)['frame_hash'])")
+          H2=$(./build/axm-blender render hero --width 320 --height 180 --threads 2 --out outputs/ci_t2.png | python3 -c "import sys,json; print(json.load(sys.stdin)['frame_hash'])")
+          echo "Determinism hashes: $H1 vs $H2"
+          test "$H1" = "$H2"
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cp build/axm-blender "${{ matrix.artifact }}"
+          sha256sum "${{ matrix.artifact }}" > "${{ matrix.artifact }}.sha256" 2>/dev/null || shasum -a 256 "${{ matrix.artifact }}" > "${{ matrix.artifact }}.sha256"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: |
+            ${{ matrix.artifact }}
+            ${{ matrix.artifact }}.sha256
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build-and-verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+      - name: Consolidate checksums and publish release
+        run: |
+          cat dist/*/*.sha256 > dist/SHA256SUMS.txt
+        shell: bash
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*/*
+            dist/SHA256SUMS.txt
+          generate_release_notes: true

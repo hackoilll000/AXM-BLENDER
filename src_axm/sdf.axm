@@ -1,0 +1,16 @@
+// AXM-BLENDER v10.0.0 — Pure AXM-LANG (0.5.1-beta) SDF Smooth Union & CSG Module
+// Binds to ISO C11 FFI: ffi/axm_mesh.h
+
+module axm.blender.sdf;
+
+extern fn axm_make_sdf_smooth_union(r1: f32, r2: f32, sep: f32, k: f32, res: i32) -> ptr;
+
+pub fn smooth_min(a: f32, b: f32, k: f32) -> f32 {
+    let h: f32 = (0.5 + 0.5 * (b - a) / k);
+    let hc: f32 = if h < 0.0 { 0.0 } else if h > 1.0 { 1.0 } else { h };
+    return b * (1.0 - hc) + a * hc - k * hc * (1.0 - hc);
+}
+
+pub fn sd_sphere(px: f32, py: f32, pz: f32, r: f32) -> f32 {
+    return sqrt(px * px + py * py + pz * pz) - r;
+}
